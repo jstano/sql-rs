@@ -41,7 +41,7 @@ cargo test -p sql-core
 # Run a single test
 cargo test lists_expand -p sql-core
 
-# Lint / format (CI runs both with warnings denied)
+# Lint / format (keep both clean, with warnings denied)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 
