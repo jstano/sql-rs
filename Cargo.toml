@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = [
+    "sql-core",
+    "sql-macros",
+    "sql-postgres",
+    "sql-rs",
+    "sql-sqlite",
+    "sql-sqlserver",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Jeff Stano <jeff@stano.com>"]
+description = "A set of tools for working with SQL"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/jstano/sql-rs"
+homepage = "https://github.com/jstano/sql-rs"
+readme = "README.md"
+keywords = ["sql"]
+
+[workspace.dependencies]
+sql-core = { version = "0.1.0", path = "sql-core" }
+sql-macros = { version = "0.1.0", path = "sql-macros" }
+sql-postgres = { version = "0.1.0", path = "sql-postgres" }
+sql-sqlite = { version = "0.1.0", path = "sql-sqlite" }
+sql-sqlserver = { version = "0.1.0", path = "sql-sqlserver" }
+
+async-stream = "0.3"
+bb8 = "0.9"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+chrono = "0.4"
+rust_decimal = "1"
+thiserror = "2"
+tokio = "1"
+uuid = "1"
+
+# Xcode 27.1's linker writes a proc-macro dylib with a mis-aligned LINKEDIT string pool when
+# cargo's default release `strip = "debuginfo"` is applied, and rustc then fails to dlopen it.
+# Build scripts and proc-macros (the build-override profile) never ship, so don't strip them.
+[profile.release.build-override]
+strip = "none"

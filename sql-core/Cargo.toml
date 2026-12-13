@@ -1,0 +1,23 @@
+[package]
+name = "sql-core"
+description = "Backend-agnostic core of sql-rs: values, named parameters, rows, statements and transactions"
+documentation = "https://docs.rs/sql-core"
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+version.workspace = true
+keywords.workspace = true
+
+[dependencies]
+async-stream.workspace = true
+chrono.workspace = true
+bb8.workspace = true
+futures-util.workspace = true
+rust_decimal.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

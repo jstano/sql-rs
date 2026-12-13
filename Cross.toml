@@ -1,0 +1,4 @@
+# The stock 0.2.5 windows-gnu image (Ubuntu 18.04, mingw-w64 7.3) lacks
+# libsynchronization.a, which current Rust std links against.
+[target.x86_64-pc-windows-gnu]
+image = "ghcr.io/cross-rs/x86_64-pc-windows-gnu:main"

@@ -1,0 +1,21 @@
+[package]
+name = "sql-sqlserver"
+description = "SQL Server backend for sql-rs"
+documentation = "https://docs.rs/sql-sqlserver"
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+version.workspace = true
+keywords.workspace = true
+
+[dependencies]
+sql-core.workspace = true
+async-stream.workspace = true
+chrono.workspace = true
+futures-util = { workspace = true, features = ["io"] }
+rust_decimal.workspace = true
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "chrono", "rust_decimal", "rustls"] }
+tokio = { workspace = true, features = ["net"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+uuid.workspace = true

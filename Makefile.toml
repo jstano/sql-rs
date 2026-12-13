@@ -1,0 +1,46 @@
+[tasks.coverage-linux]
+workspace = false
+script = ["cargo tarpaulin --workspace --all-features --tests --out Html"]
+
+[tasks.coverage-mac]
+workspace = false
+script = '''
+echo "*** Generating coverage: $pwd"
+export CARGO_INCREMENTAL=0
+export RUSTFLAGS="-Cinstrument-coverage -Copt-level=0 -Clink-dead-code"
+export LLVM_PROFILE_FILE="$PWD/target/coverage/profraw/project-%p-%m.profraw"
+rm -rf target/coverage/profraw
+cargo test --all --workspace
+grcov target/coverage/profraw -s . --binary-path target/debug/ -t html --branch --ignore-not-existing -o target/coverage/
+echo "*** Coverage report generated at target/coverage/html/index.html"
+'''
+
+[tasks.coverage]
+description = "Run OS-specific coverage"
+workspace = false
+run_task = [
+    { name = "coverage-linux", condition = { platforms = ["linux"] } },
+    { name = "coverage-mac", condition = { platforms = ["mac"] } }
+]
+
+[tasks.build-linux-arm64]
+script = [
+    "cross build --release --target aarch64-unknown-linux-gnu"
+]
+
+[tasks.build-linux-x86_64]
+script = [
+    "cross build --release --target x86_64-unknown-linux-gnu"
+]
+
+[tasks.build-windows-x86_64]
+script = [
+    "cross build --release --target x86_64-pc-windows-gnu"
+]
+
+[tasks.build-all]
+dependencies = [
+    "build-linux-arm64",
+    "build-linux-x86_64",
+    "build-windows-x86_64"
+]

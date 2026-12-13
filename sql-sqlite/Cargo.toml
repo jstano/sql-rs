@@ -1,0 +1,21 @@
+[package]
+name = "sql-sqlite"
+description = "SQLite backend for sql-rs"
+documentation = "https://docs.rs/sql-sqlite"
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+version.workspace = true
+keywords.workspace = true
+
+[dependencies]
+sql-core.workspace = true
+async-stream.workspace = true
+chrono.workspace = true
+rusqlite = { version = "0.44", features = ["bundled"] }
+rust_decimal.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

@@ -1,0 +1,34 @@
+[package]
+name = "sql-rs"
+description = "A simple async SQL wrapper for PostgreSQL, SQL Server and SQLite"
+documentation = "https://docs.rs/sql-rs"
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+version.workspace = true
+keywords.workspace = true
+
+[features]
+# No database is on by default: ask for the ones you use.
+default = []
+postgres = ["dep:sql-postgres"]
+sqlite = ["dep:sql-sqlite"]
+sqlserver = ["dep:sql-sqlserver"]
+
+[dependencies]
+sql-core.workspace = true
+sql-macros.workspace = true
+sql-postgres = { workspace = true, optional = true }
+sql-sqlite = { workspace = true, optional = true }
+sql-sqlserver = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Turns every backend on for the integration tests.
+sql-rs = { path = ".", features = ["postgres", "sqlite", "sqlserver"] }
+native-tls = "0.2"
+postgres-native-tls = "0.5"
+futures-util.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+testcontainers = "0.23"
+testcontainers-modules = { version = "0.11", features = ["postgres", "mssql_server"] }

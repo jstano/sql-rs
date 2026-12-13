@@ -1,0 +1,177 @@
+# AGENTS.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Commit Policy
+
+**DO NOT commit code changes without explicit user approval.**
+
+When you complete implementation work:
+1. Verify that tests pass
+2. Summarize what was implemented
+3. Wait for user confirmation before creating a commit
+
+This ensures the user has the final say on what gets committed to the repository.
+
+---
+
+## Project Overview
+
+sql-rs is a Rust workspace providing a simple async SQL wrapper for PostgreSQL, SQL Server and SQLite, modelled on the Java `platform-spring-jdbc` library (`NamedParameterJdbcTemplate` style):
+- `:name` parameters rewritten to the dialect's positional placeholders
+- Fluent `Query` / `Update` statements, row mapping via `FromRow`
+- Streaming results, transactions as RAII guards (savepoints when nested)
+- A `BooleanMode` (Native, `Y`/`N`, `Yes`/`No`) for legacy boolean columns
+- Connection pooling via bb8, with session setup and PostgreSQL TLS
+
+Supported databases: PostgreSQL (tokio-postgres), SQL Server (tiberius), SQLite (rusqlite, bundled). sqlx is intentionally not used because it dropped SQL Server support.
+
+## Build & Test Commands
+
+```bash
+# Build entire workspace
+cargo build --workspace
+
+# Run all tests (Docker-backed integration tests skip themselves without RUN_DOCKER_TESTS)
+cargo test --workspace
+
+# Run tests for a specific crate
+cargo test -p sql-core
+
+# Run a single test
+cargo test lists_expand -p sql-core
+
+# Lint / format (CI runs both with warnings denied)
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all
+
+# Docker-backed integration tests (PostgreSQL)
+RUN_DOCKER_TESTS=1 cargo test -p sql-rs --test integration
+
+# Colima users: testcontainers does not find the socket on its own
+export DOCKER_HOST=unix://$HOME/.colima/default/docker.sock
+
+# SQL Server integration test (ignored by default, see Testing)
+RUN_DOCKER_TESTS=1 cargo test -p sql-rs --test integration -- --ignored
+
+# Generate documentation
+cargo doc --workspace --open
+
+# Generate code coverage (macOS)
+cargo make coverage
+```
+
+## Architecture
+
+### Workspace Structure
+
+```
+sql-core       → Executor trait, Query/Update, Transaction, Value, Row, Params, :name rewriting
+sql-macros     → #[derive(FromRow)], #[derive(IntoParams)] (proc-macro)
+sql-postgres   → PostgresConnection, PostgresManager/PostgresPool (tokio-postgres)
+sql-sqlserver  → SqlServerConnection, SqlServerManager/SqlServerPool (tiberius)
+sql-sqlite     → SqliteConnection, SqliteManager/SqlitePool (rusqlite, one thread per connection)
+sql-rs         → Facade re-exporting the above (features: postgres, sqlite, sqlserver; none by default); integration tests live here
+```
+
+Users depend on `sql-rs`. The derive macros emit paths under `::sql_rs` (override with `#[sql(crate = "...")]`), so code inside the workspace that uses them must go through the facade.
+
+### Data Flow
+
+```
+sql.query("... :name ...").param(..)
+  → Params (+ BooleanMode applied)
+  → rewrite_named_parameters → "... $1 ..." / "... @P1 ..." + Vec<Value>
+  → Executor::stream_rows / run   (backend: Value → driver types)
+  → Row (column names + Vec<Value>) → FromRow → T
+```
+
+### Core Abstractions (`sql-core/src/`)
+
+- **`Executor`** (`executor.rs`) - the central trait, implemented by backend connections, `PooledConnection` and `Transaction`. Backends implement only the required `#[doc(hidden)]` methods: `dialect`, `boolean_mode`, `tx_state`, `stream_rows`, `run`, `batch`. Everything user-facing (`query`, `query_map`, `query_scalar`, `update`, `begin`, `begin_with`) is a provided method. Write application code as `async fn f(db: &mut impl Executor)` so it works in or out of a transaction. Native async-fn-in-trait is used, so the trait is **not** dyn-compatible; stay generic.
+- **`Value`** (`value.rs`) - backend-agnostic parameter/column value. `From<T> for Value` for binding (`Option<T>` → NULL, `Vec<T>` → list, `Vec<u8>` → bytes; there is deliberately no `From<u8>`), `TryFrom<Value> for T` for reading (numeric widening with range checks, lenient `bool` that reads every `BooleanMode` form).
+- **`Params` / `IntoParams` / `params!`** (`params.rs`) - named parameter set (later binding of a name wins). `BooleanMode` is applied when a statement runs, not when a value is bound.
+- **`rewrite_named_parameters`** (`named.rs`) - scans SQL, skipping `'...'`, `"..."`, `[...]` (SQL Server), `--`, `/* */` and `::`. A repeated name binds once and reuses the placeholder; a `Value::List` expands to `$2, $3, ...`; an empty list is an error rather than `in ()`.
+- **`Row` / `FromRow`** (`row.rs`, `from_row.rs`) - `Row::try_get` clones, `Row::take` moves the value out (leaves NULL). `FromRow::from_row(&mut Row)` uses `take`. Tuples up to 6 implement `FromRow` by position.
+- **`Query` / `Update`** (`statement.rs`) - `#[must_use]` builders. `Query::fetch()` is the primitive (a lazy `Stream`); `fetch_all`/`fetch_optional`/`fetch_one` are built on it. `Update::execute_batch` runs once per `IntoParams` item. `Update::execute_returning_key` extends an insert via `Dialect::returning_key_sql` (`returning col`, unquoted / `SCOPE_IDENTITY()`).
+
+### Transactions (`sql-core/src/transaction.rs`)
+
+`db.begin().await?` returns a `Transaction` guard that is itself an `Executor`. End it with `commit()` / `rollback()`; dropping it rolls back. `tx.begin()` opens a savepoint.
+
+- Each connection owns a `TxState` (depth, pending rollback, isolation flag) exposed via `Executor::tx_state`; the `Transaction` delegates to the underlying connection's state.
+- `Drop` cannot be async, so a dropped guard records `pending_rollback` and the rollback is sent lazily by `flush()`, which `Query`/`Update`/`begin` call before every statement. `reset_transaction()` does the same for pool recycling.
+- `begin()` records the rollback as pending *before* sending `BEGIN`, so a dropped `begin` future cannot leave an untracked transaction. On SQL Server that connection is then unusable (tiberius loses the transaction descriptor) and the pool replaces it.
+- Dialect specifics live on `Dialect` as private helpers: PostgreSQL uses `BEGIN [ISOLATION LEVEL ..]` / `SAVEPOINT` / `RELEASE` / `ROLLBACK TO`; SQL Server uses `BEGIN TRANSACTION` / `SAVE TRANSACTION` / `ROLLBACK TRANSACTION name`, has no release, and its isolation level is session-scoped so it is reset to READ COMMITTED after the outermost transaction ends.
+- Not supported (vs. Spring): propagation modes other than "nest as savepoint", transaction timeouts.
+
+### Pooling (`sql-core/src/pool.rs`)
+
+`Pool<M>` / `PooledConnection<M>` wrap `bb8`; bb8 types stay private. Backends implement `ConnectionManager` (`connect`, `check`, `is_closed`), and a private `Adapter` turns that into `bb8::ManageConnection`, adding `init_sql` / `after_connect` session setup, timeouts and transaction reset.
+
+- Builder defaults: `max_size` 10, no `min_idle`, idle timeout 10 min, max lifetime 30 min, wait/create/recycle/rollback timeouts 30s. bb8's reaper runs at least every 30s (more often if a lifetime is shorter).
+- bb8 does not return connection errors from `get`, so the adapter keeps the last one and `Error::PoolTimeout` carries it.
+- Dropping a `PooledConnection` with transaction state (`TxState::is_dirty`) spawns the rollback immediately; `has_broken` discards the connection if it is still dirty (failed, timed out, or no runtime).
+- `Adapter::connect` boxes the connect future: tiberius' is large and overflows a 2 MiB thread stack in debug builds otherwise. Keep it boxed.
+- Unit tests use a fake manager and need no database.
+
+### Backends
+
+**PostgreSQL** (`sql-postgres`):
+- `convert.rs`: parameters are binary, so every `PgParam` arm must convert to the server's type or fail (use `to_sql_checked`, never a bare `to_sql` for an unchecked type).
+- `PgParam` implements `ToSql` and adapts a `Value` to whatever type the server inferred (an `i32` binds to `bigint`, a string to `uuid`, a naive datetime to `timestamptz` as UTC). `read_value` maps result column types back to `Value`; unsupported types (json, arrays, ...) return `Error::UnsupportedType`.
+- Placeholders `$n`. `stream_rows` uses `Client::query_raw`.
+- Pool check: rejects a closed client. TLS: `PostgresManager::with_tls` takes any `MakeTlsConnect` (type-erased into a connect closure); the default is `NoTls`.
+
+**SQL Server** (`sql-sqlserver`):
+- `convert.rs`: `bind` maps `Value` to tiberius `IntoSql` types; `read_value` maps `ColumnData` back (`tinyint` → `I16`; XML is unsupported). NULL parameters bind untyped.
+- Placeholders `@Pn`. `stream_rows` uses `Query::query(..).into_row_stream()` (first result set only). `batch` uses `simple_query` so `BEGIN TRANSACTION` is not wrapped in `sp_executesql`.
+- Tiberius uses `futures_io` traits, so the connection is generic over `futures_util::io::{AsyncRead, AsyncWrite}`; the default stream is `Compat<TcpStream>`.
+- Pool check: a `SELECT 1` probe (tiberius cannot tell if the socket died). TLS is configured in the connection string.
+
+**SQLite** (`sql-sqlite`):
+- `worker.rs`: `rusqlite` is blocking, so each connection lives on its own thread and runs queued closures; rows come back over a bounded channel ending in an explicit `Done`.
+- `convert.rs`: dates, times and UUIDs bind as text (`value.rs` parses them back). Decimals bind as numbers when exact, because SQLite orders numbers before text.
+- SQLite can roll a transaction back by itself; `ensure_in_transaction` fails later statements instead of letting them autocommit.
+- Placeholders `?n`. `BEGIN IMMEDIATE` for `Serializable`, otherwise `BEGIN`.
+
+## Testing
+
+**Unit tests** live in the same file as the code they test (`named.rs`, `value.rs`, `params.rs`, `row.rs`).
+
+**Integration tests:** `sql-rs/tests/integration.rs` runs one generic `scenario(&mut impl Executor)` against each database via testcontainers (derives, batch, streaming, scalars/tuples/closures, transactions, savepoints, drop-rollback), then `pool_scenario` (leaked transaction, `tokio::spawn`). SQLite needs no Docker, so its test always runs. `postgres_tls` checks TLS for direct and pooled connections. The SQL Server test also checks connection reuse, isolation-level reset and replacement of a killed connection.
+- Skipped unless `RUN_DOCKER_TESTS` is set.
+- The SQL Server test is `#[ignore]`d because the image is amd64-only and needs at least 2 GB RAM. It passes on Apple Silicon under Rosetta, but crashes on startup under QEMU (colima's default profile).
+
+  ```bash
+  colima start sqlrs-test --vm-type vz --vz-rosetta --cpu 4 --memory 4 --disk 30 --activate=false
+  DOCKER_HOST=unix://$HOME/.colima/sqlrs-test/docker.sock RUN_DOCKER_TESTS=1 \
+    cargo test -p sql-rs --test integration sqlserver -- --ignored
+  colima stop sqlrs-test
+  ```
+- **Apple Silicon:** the SQL Server image is amd64-only and crashes under QEMU emulation (`Invalid mapping of address ... in reserved address space`). Use Rosetta instead:
+  - Colima (macOS 13+): `colima stop && colima start --vz-rosetta` if the VM is already `vz`. Otherwise recreate it with `colima delete && colima start --arch aarch64 --vm-type vz --vz-rosetta --cpu 4 --memory 6` (`delete` wipes existing containers).
+  - Docker Desktop: enable "Use Rosetta for x86_64/amd64 emulation on Apple Silicon" (requires the Virtualization framework).
+  - Otherwise use a remote amd64 host via `DOCKER_HOST`.
+
+## Adding a New Database
+
+1. Create `sql-{db}/` and add it to the workspace `members` and `[workspace.dependencies]`.
+2. Add a `Dialect` variant in `sql-core/src/executor.rs`: `placeholder`, and every transaction helper in `transaction.rs` (`begin_sql`, `commit_sql`, `rollback_sql`, `savepoint_sql`, `release_sql`, `rollback_to_sql`, `restore_isolation_sql`).
+3. Implement `Executor` for a connection struct that owns a `TxState` and a `BooleanMode`; write `convert.rs` for `Value` ↔ driver types.
+4. Implement `sql_core::ConnectionManager` (`connect`, `check`, `is_closed`); the pool handles transaction reset.
+5. Re-export it from `sql-rs` behind an opt-in feature (also add it to the self dev-dependency), and add a container to `sql-rs/tests/integration.rs` that runs `scenario`.
+
+## Extending the Value Model
+
+1. Add the variant to `Value` and its `From` / `TryFrom` impls in `sql-core/src/value.rs`.
+2. Handle it in both backends' `convert.rs` (binding and reading).
+3. Add a unit test in `value.rs` and an assertion in the integration scenario.
+
+## Conventions
+
+- **Edition:** Rust 2024 (uses `AsyncFn*`-era features, let-chains and native async fn in traits).
+- Public enums and option structs are `#[non_exhaustive]`; statement builders are `#[must_use]`.
+- Prefer std traits (`From`, `TryFrom`, `FromRow`/`IntoParams` derives) over bespoke conversion traits.
+- Keep `sql-core` driver-free: no tokio-postgres or tiberius types may leak into it.
+- Dual-licensed MIT OR Apache-2.0.

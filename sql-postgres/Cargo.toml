@@ -1,0 +1,20 @@
+[package]
+name = "sql-postgres"
+description = "PostgreSQL backend for sql-rs"
+documentation = "https://docs.rs/sql-postgres"
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+version.workspace = true
+keywords.workspace = true
+
+[dependencies]
+sql-core.workspace = true
+async-stream.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+rust_decimal = { workspace = true, features = ["db-tokio-postgres"] }
+tokio = { workspace = true, features = ["rt"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-uuid-1"] }
+uuid.workspace = true

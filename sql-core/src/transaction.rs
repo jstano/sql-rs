@@ -1,0 +1,286 @@
+use crate::{BooleanMode, Dialect, Executor, Result, RowStream, Value};
+use std::future::Future;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IsolationLevel {
+    ReadUncommitted,
+    ReadCommitted,
+    RepeatableRead,
+    Serializable,
+}
+
+impl IsolationLevel {
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            IsolationLevel::ReadUncommitted => "READ UNCOMMITTED",
+            IsolationLevel::ReadCommitted => "READ COMMITTED",
+            IsolationLevel::RepeatableRead => "REPEATABLE READ",
+            IsolationLevel::Serializable => "SERIALIZABLE",
+        }
+    }
+}
+
+/// Options for [`Executor::begin_with`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TransactionOptions {
+    /// Isolation level for a new transaction; `None` keeps the database default.
+    pub isolation_level: Option<IsolationLevel>,
+}
+
+impl TransactionOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn isolation_level(mut self, level: IsolationLevel) -> Self {
+        self.isolation_level = Some(level);
+        self
+    }
+}
+
+/// Transaction bookkeeping a connection keeps between statements. Backends embed one
+/// (`TxState::default()`) and hand it out from [`Executor::tx_state`].
+#[derive(Debug, Default)]
+pub struct TxState {
+    /// Open transaction levels: 0 = none, 1 = transaction, 2+ = savepoints.
+    depth: usize,
+    /// Shallowest level still to be rolled back: its guard was dropped without
+    /// commit/rollback, or its `BEGIN` was never confirmed.
+    pending_rollback: Option<usize>,
+    /// The session isolation level was changed and must be restored afterwards.
+    isolation_changed: bool,
+}
+
+impl TxState {
+    /// Whether the connection has a transaction open (including one awaiting its
+    /// deferred rollback).
+    pub fn in_transaction(&self) -> bool {
+        self.depth > 0
+    }
+
+    /// Whether the connection still carries transaction state that must not leak to
+    /// another user: an open (or possibly open) transaction, or a changed isolation
+    /// level.
+    pub fn is_dirty(&self) -> bool {
+        self.depth > 0 || self.isolation_changed || self.pending_rollback.is_some()
+    }
+}
+
+impl Dialect {
+    fn begin_sql(self, isolation: Option<crate::IsolationLevel>) -> String {
+        match (self, isolation) {
+            (Dialect::Postgres, None) => "BEGIN".into(),
+            (Dialect::Postgres, Some(l)) => format!("BEGIN ISOLATION LEVEL {}", l.as_sql()),
+            // SQLite is always serializable. Asking for it takes the write lock up
+            // front, so the transaction cannot fail when it first writes.
+            (Dialect::Sqlite, Some(crate::IsolationLevel::Serializable)) => {
+                "BEGIN IMMEDIATE".into()
+            }
+            (Dialect::Sqlite, _) => "BEGIN".into(),
+            (Dialect::SqlServer, None) => "BEGIN TRANSACTION".into(),
+            (Dialect::SqlServer, Some(l)) => {
+                format!(
+                    "SET TRANSACTION ISOLATION LEVEL {}; BEGIN TRANSACTION",
+                    l.as_sql()
+                )
+            }
+        }
+    }
+
+    fn commit_sql(self) -> &'static str {
+        match self {
+            Dialect::Postgres | Dialect::Sqlite => "COMMIT",
+            Dialect::SqlServer => "COMMIT TRANSACTION",
+        }
+    }
+
+    fn rollback_sql(self) -> &'static str {
+        match self {
+            Dialect::Postgres | Dialect::Sqlite => "ROLLBACK",
+            Dialect::SqlServer => "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION",
+        }
+    }
+
+    fn savepoint_sql(self, level: usize) -> String {
+        match self {
+            Dialect::Postgres | Dialect::Sqlite => format!("SAVEPOINT sql_rs_sp_{level}"),
+            Dialect::SqlServer => format!("SAVE TRANSACTION sql_rs_sp_{level}"),
+        }
+    }
+
+    fn release_sql(self, level: usize) -> Option<String> {
+        match self {
+            Dialect::Postgres | Dialect::Sqlite => {
+                Some(format!("RELEASE SAVEPOINT sql_rs_sp_{level}"))
+            }
+            Dialect::SqlServer => None, // SQL Server has no explicit release
+        }
+    }
+
+    fn rollback_to_sql(self, level: usize) -> String {
+        match self {
+            Dialect::Postgres | Dialect::Sqlite => {
+                format!("ROLLBACK TO SAVEPOINT sql_rs_sp_{level}")
+            }
+            Dialect::SqlServer => format!("ROLLBACK TRANSACTION sql_rs_sp_{level}"),
+        }
+    }
+
+    /// SQL Server keeps the isolation level on the session, so it is reset afterwards.
+    fn restore_isolation_sql(self) -> Option<&'static str> {
+        match self {
+            Dialect::Postgres | Dialect::Sqlite => None,
+            Dialect::SqlServer => Some("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"),
+        }
+    }
+}
+
+/// An open transaction (or savepoint). Run statements through it exactly as you would
+/// through the connection it came from; end it with [`commit`](Self::commit) or
+/// [`rollback`](Self::rollback). Dropping it without either rolls back.
+#[must_use = "a transaction that is dropped without commit() is rolled back"]
+pub struct Transaction<'c, E: Executor> {
+    exec: &'c mut E,
+    level: usize,
+    finished: bool,
+}
+
+pub(crate) async fn begin<E: Executor>(
+    exec: &mut E,
+    options: TransactionOptions,
+) -> Result<Transaction<'_, E>> {
+    flush(exec).await?;
+    let dialect = exec.dialect();
+    let depth = exec.tx_state().depth;
+    if depth == 0 {
+        // This future can be dropped after `BEGIN` is sent but before the reply, so
+        // the rollback is owed until the reply arrives. Rolling back is harmless if
+        // the server never started the transaction. On SQL Server it fails instead,
+        // because the transaction's id was in the lost reply, which keeps the
+        // connection dirty until it is closed.
+        let state = exec.tx_state();
+        state.pending_rollback = Some(1);
+        state.isolation_changed = options.isolation_level.is_some();
+        exec.batch(&dialect.begin_sql(options.isolation_level))
+            .await?;
+        exec.tx_state().pending_rollback = None;
+    } else {
+        // A savepoint left behind by a dropped future holds no work and ends with
+        // the outer transaction.
+        exec.batch(&dialect.savepoint_sql(depth + 1)).await?;
+    }
+    exec.tx_state().depth = depth + 1;
+    Ok(Transaction {
+        exec,
+        level: depth + 1,
+        finished: false,
+    })
+}
+
+/// Applies a rollback deferred by a dropped [`Transaction`]. Called before every
+/// statement.
+pub(crate) async fn flush<E: Executor>(exec: &mut E) -> Result<()> {
+    let Some(level) = exec.tx_state().pending_rollback else {
+        return Ok(());
+    };
+    let dialect = exec.dialect();
+    if level <= 1 {
+        exec.batch(dialect.rollback_sql()).await?;
+        end_outermost(exec).await?;
+    } else {
+        exec.batch(&dialect.rollback_to_sql(level)).await?;
+        exec.tx_state().depth = level - 1;
+    }
+    exec.tx_state().pending_rollback = None;
+    Ok(())
+}
+
+async fn end_outermost<E: Executor>(exec: &mut E) -> Result<()> {
+    let dialect = exec.dialect();
+    exec.tx_state().depth = 0;
+    if exec.tx_state().isolation_changed {
+        if let Some(sql) = dialect.restore_isolation_sql() {
+            exec.batch(sql).await?;
+        }
+        // Cleared only once restored, so a failure leaves the connection marked dirty.
+        exec.tx_state().isolation_changed = false;
+    }
+    Ok(())
+}
+
+/// Rolls back any transaction left open on `exec`. Pool managers call this when a
+/// connection is returned.
+pub async fn reset_transaction<E: Executor>(exec: &mut E) -> Result<()> {
+    if exec.tx_state().depth > 0 {
+        exec.tx_state().pending_rollback = Some(1);
+    }
+    flush(exec).await
+}
+
+impl<E: Executor> Transaction<'_, E> {
+    pub async fn commit(mut self) -> Result<()> {
+        flush(self.exec).await?;
+        let dialect = self.exec.dialect();
+        if self.level == 1 {
+            self.exec.batch(dialect.commit_sql()).await?;
+            end_outermost(self.exec).await?;
+        } else {
+            if let Some(sql) = dialect.release_sql(self.level) {
+                self.exec.batch(&sql).await?;
+            }
+            self.exec.tx_state().depth = self.level - 1;
+        }
+        self.finished = true;
+        Ok(())
+    }
+
+    pub async fn rollback(mut self) -> Result<()> {
+        self.exec.tx_state().pending_rollback = Some(
+            self.exec
+                .tx_state()
+                .pending_rollback
+                .map_or(self.level, |l| l.min(self.level)),
+        );
+        flush(self.exec).await?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl<E: Executor> Drop for Transaction<'_, E> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let level = self.level;
+            let state = self.exec.tx_state();
+            state.pending_rollback = Some(state.pending_rollback.map_or(level, |l| l.min(level)));
+        }
+    }
+}
+
+impl<E: Executor> Executor for Transaction<'_, E> {
+    fn dialect(&self) -> Dialect {
+        self.exec.dialect()
+    }
+
+    fn boolean_mode(&self) -> BooleanMode {
+        self.exec.boolean_mode()
+    }
+
+    fn tx_state(&mut self) -> &mut TxState {
+        self.exec.tx_state()
+    }
+
+    fn stream_rows(&mut self, sql: String, params: Vec<Value>) -> RowStream<'_> {
+        self.exec.stream_rows(sql, params)
+    }
+
+    fn run(&mut self, sql: String, params: Vec<Value>) -> impl Future<Output = Result<u64>> + Send {
+        self.exec.run(sql, params)
+    }
+
+    fn batch(&mut self, sql: &str) -> impl Future<Output = Result<()>> + Send {
+        self.exec.batch(sql)
+    }
+}
