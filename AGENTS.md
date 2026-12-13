@@ -89,7 +89,7 @@ sql.query("... :name ...").param(..)
 ### Core Abstractions (`sql-core/src/`)
 
 - **`Executor`** (`executor.rs`) - the central trait, implemented by backend connections, `PooledConnection` and `Transaction`. Backends implement only the required `#[doc(hidden)]` methods: `dialect`, `boolean_mode`, `tx_state`, `stream_rows`, `run`, `batch`. Everything user-facing (`query`, `query_map`, `query_scalar`, `update`, `begin`, `begin_with`) is a provided method. Write application code as `async fn f(db: &mut impl Executor)` so it works in or out of a transaction. Native async-fn-in-trait is used, so the trait is **not** dyn-compatible; stay generic.
-- **`Value`** (`value.rs`) - backend-agnostic parameter/column value. `From<T> for Value` for binding (`Option<T>` → NULL, `Vec<T>` → list, `Vec<u8>` → bytes; there is deliberately no `From<u8>`), `TryFrom<Value> for T` for reading (numeric widening with range checks, lenient `bool` that reads every `BooleanMode` form).
+- **`Value`** (`value.rs`) - backend-agnostic parameter/column value. `From<T> for Value` for binding (`None::<T>` → a typed NULL, `Vec<T>` → list, `Vec<u8>` → bytes; there is deliberately no `From<u8>`), `TryFrom<Value> for T` for reading (numeric widening with range checks, lenient `bool` that reads every `BooleanMode` form).
 - **`Params` / `IntoParams` / `params!`** (`params.rs`) - named parameter set (later binding of a name wins). `BooleanMode` is applied when a statement runs, not when a value is bound.
 - **`rewrite_named_parameters`** (`named.rs`) - scans SQL, skipping `'...'`, `"..."`, `[...]` (SQL Server), `--`, `/* */` and `::`. A repeated name binds once and reuses the placeholder; a `Value::List` expands to `$2, $3, ...`; an empty list is an error rather than `in ()`.
 - **`Row` / `FromRow`** (`row.rs`, `from_row.rs`) - `Row::try_get` clones, `Row::take` moves the value out (leaves NULL). `FromRow::from_row(&mut Row)` uses `take`. Tuples up to 6 implement `FromRow` by position.
@@ -124,8 +124,10 @@ sql.query("... :name ...").param(..)
 - Pool check: rejects a closed client. TLS: `PostgresManager::with_tls` takes any `MakeTlsConnect` (type-erased into a connect closure); the default is `NoTls`.
 
 **SQL Server** (`sql-sqlserver`):
-- `convert.rs`: `bind` maps `Value` to tiberius `IntoSql` types; `read_value` maps `ColumnData` back (`tinyint` → `I16`; XML is unsupported). NULL parameters bind untyped.
-- Placeholders `@Pn`. `stream_rows` uses `Query::query(..).into_row_stream()` (first result set only). `batch` uses `simple_query` so `BEGIN TRANSACTION` is not wrapped in `sp_executesql`.
+- `convert.rs`: `bind` maps `Value` to tiberius `IntoSql` types; `read_value` maps `ColumnData` back (`tinyint` → `I16`; XML is unsupported). `Value::Null` binds as nvarchar NULL; `Value::TypedNull(kind)` binds `Option::<matching type>::None`.
+- Placeholders `@Pn`. `stream_rows` iterates `Query::query(..)` items, yielding rows from every result set, each with its own result set's column names. `run` returns the last row count (the statement's own; trigger counts come before it). `batch` uses `simple_query` so `BEGIN TRANSACTION` is not wrapped in `sp_executesql`.
+- Inside a transaction, `run` / `stream_rows` prefix statements with `IF @@TRANCOUNT = 0 THROW ...` so that work after a server-side rollback (deadlock, `XACT_ABORT`) fails instead of autocommitting. Statements that must start a batch (`CREATE VIEW/PROC/...`) are left unguarded.
+- SQL Server will not convert an nvarchar NULL to `varbinary`, so `None::<T>` binds as a typed NULL (`Value::TypedNull`); only a hand-built `Value::Null` is nvarchar.
 - Tiberius uses `futures_io` traits, so the connection is generic over `futures_util::io::{AsyncRead, AsyncWrite}`; the default stream is `Compat<TcpStream>`.
 - Pool check: a `SELECT 1` probe (tiberius cannot tell if the socket died). TLS is configured in the connection string.
 
@@ -164,8 +166,8 @@ sql.query("... :name ...").param(..)
 
 ## Extending the Value Model
 
-1. Add the variant to `Value` and its `From` / `TryFrom` impls in `sql-core/src/value.rs`.
-2. Handle it in both backends' `convert.rs` (binding and reading).
+1. Add the variant to `Value` and its `From` / `TryFrom` impls in `sql-core/src/value.rs`. Also add a `NullKind` variant and an `impl_value_type!` entry (so `None::<T>` is a typed NULL), and handle both in `Value::kind` and `BooleanMode` if relevant.
+2. Handle it in every backend's `convert.rs` (binding, the typed NULL arm, and reading). SQL Server needs a `NullKind` arm binding `Option::<T>::None`.
 3. Add a unit test in `value.rs` and an assertion in the integration scenario.
 
 ## Conventions

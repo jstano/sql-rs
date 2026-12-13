@@ -1,11 +1,29 @@
-use sql_core::{Decimal, Error, Result, Uuid, Value, chrono};
+use sql_core::{Decimal, Error, NullKind, Result, Uuid, Value, chrono};
 use tiberius::{ColumnData, FromSql, Query};
 
 /// Binds `value` as the next `@Pn` parameter.
 pub fn bind(query: &mut Query<'_>, value: &Value) -> Result<()> {
     match value {
-        // NULLs are untyped here; SQL Server coerces them to the target column type.
+        // An untyped NULL binds as nvarchar; SQL Server converts that to most column
+        // types, but not to varbinary. Typed NULLs bind as their own type.
         Value::Null => query.bind(Option::<&str>::None),
+        Value::TypedNull(kind) => match kind {
+            NullKind::Bool => query.bind(Option::<bool>::None),
+            NullKind::I16 => query.bind(Option::<i16>::None),
+            NullKind::I32 => query.bind(Option::<i32>::None),
+            NullKind::I64 => query.bind(Option::<i64>::None),
+            NullKind::F32 => query.bind(Option::<f32>::None),
+            NullKind::F64 => query.bind(Option::<f64>::None),
+            NullKind::Decimal => query.bind(Option::<Decimal>::None),
+            NullKind::Text => query.bind(Option::<&str>::None),
+            NullKind::Bytes => query.bind(Option::<&[u8]>::None),
+            NullKind::Date => query.bind(Option::<chrono::NaiveDate>::None),
+            NullKind::Time => query.bind(Option::<chrono::NaiveTime>::None),
+            NullKind::DateTime => query.bind(Option::<chrono::NaiveDateTime>::None),
+            NullKind::DateTimeUtc => query.bind(Option::<chrono::DateTime<chrono::Utc>>::None),
+            NullKind::Uuid => query.bind(Option::<Uuid>::None),
+            _ => query.bind(Option::<&str>::None),
+        },
         Value::Bool(v) => query.bind(*v),
         Value::I16(v) => query.bind(*v),
         Value::I32(v) => query.bind(*v),

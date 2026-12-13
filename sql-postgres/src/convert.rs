@@ -1,7 +1,7 @@
 use bytes_compat::BytesMut;
 use sql_core::{Decimal, Error, Result, Uuid, Value};
 use std::error::Error as StdError;
-use tokio_postgres::types::{IsNull, Kind, ToSql, Type, to_sql_checked};
+use tokio_postgres::types::{FromSql, IsNull, Kind, ToSql, Type, to_sql_checked};
 
 mod bytes_compat {
     pub use tokio_postgres::types::private::BytesMut;
@@ -36,6 +36,12 @@ fn text_param(v: &String, ty: &Type, out: &mut BytesMut) -> std::result::Result<
         Type::UUID => Uuid::parse_str(v)?.to_sql(ty, out),
         // The binary format of these is the text itself.
         Type::JSON | Type::XML => v.to_sql(ty, out),
+        // jsonb is a version byte (1) followed by the text.
+        Type::JSONB => {
+            out.extend_from_slice(&[1]);
+            out.extend_from_slice(v.as_bytes());
+            Ok(IsNull::No)
+        }
         _ if matches!(ty.kind(), Kind::Enum(_)) => v.to_sql(ty, out),
         _ => v.to_sql_checked(ty, out),
     }
@@ -49,7 +55,7 @@ impl ToSql for PgParam<'_> {
             ty = base;
         }
         match self.0 {
-            Value::Null => Ok(IsNull::Yes),
+            Value::Null | Value::TypedNull(_) => Ok(IsNull::Yes),
             Value::Bool(v) => v.to_sql_checked(ty, out),
             Value::I16(v) => int_param((*v).into(), ty, out),
             Value::I32(v) => int_param((*v).into(), ty, out),
@@ -93,16 +99,84 @@ impl ToSql for PgParam<'_> {
     to_sql_checked!();
 }
 
+/// The raw bytes of a column of any type, so a domain can be decoded as the type
+/// underneath it: the `FromSql` impls of `String` and friends reject a domain.
+struct Raw<'a>(Option<&'a [u8]>);
+
+impl<'a> FromSql<'a> for Raw<'a> {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> std::result::Result<Self, BoxError> {
+        Ok(Raw(Some(raw)))
+    }
+
+    fn from_sql_null(_: &Type) -> std::result::Result<Self, BoxError> {
+        Ok(Raw(None))
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+}
+
+/// Decodes the text of a json (the text itself) or jsonb (a version byte, then the
+/// text) value.
+fn json_text(ty: &Type, raw: &[u8]) -> std::result::Result<String, BoxError> {
+    let text = if *ty == Type::JSONB {
+        match raw.split_first() {
+            Some((1, text)) => text,
+            _ => return Err("unsupported jsonb version".into()),
+        }
+    } else {
+        raw
+    };
+    Ok(std::str::from_utf8(text)?.to_owned())
+}
+
 pub fn read_value(row: &tokio_postgres::Row, i: usize) -> Result<Value> {
+    let column = &row.columns()[i];
+    let raw = row.try_get::<_, Raw>(i).map_err(Error::driver)?.0;
+    decode(column.type_(), raw).map_err(|e| match e {
+        Decoded::Unsupported => {
+            Error::UnsupportedType(format!("{} (column {})", column.type_(), column.name()))
+        }
+        Decoded::Failed(e) => Error::driver(DecodeError(e.to_string())),
+    })
+}
+
+#[derive(Debug)]
+struct DecodeError(String);
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl StdError for DecodeError {}
+
+enum Decoded {
+    Unsupported,
+    Failed(BoxError),
+}
+
+impl From<BoxError> for Decoded {
+    fn from(e: BoxError) -> Self {
+        Decoded::Failed(e)
+    }
+}
+
+/// Converts the binary value of a column of type `ty` into a [`Value`].
+fn decode(ty: &Type, raw: Option<&[u8]>) -> std::result::Result<Value, Decoded> {
+    // A domain is stored in the format of the type underneath it.
+    let mut ty = ty;
+    while let Kind::Domain(base) = ty.kind() {
+        ty = base;
+    }
     macro_rules! get {
         ($t:ty, $wrap:expr) => {
-            row.try_get::<_, Option<$t>>(i)
-                .map_err(Error::driver)?
-                .map_or(Value::Null, $wrap)
+            <Option<$t> as FromSql>::from_sql_nullable(ty, raw)?.map_or(Value::Null, $wrap)
         };
     }
 
-    let ty = row.columns()[i].type_();
     Ok(match *ty {
         Type::BOOL => get!(bool, Value::Bool),
         Type::INT2 => get!(i16, Value::I16),
@@ -115,18 +189,26 @@ pub fn read_value(row: &tokio_postgres::Row, i: usize) -> Result<Value> {
         Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
             get!(String, Value::Text)
         }
+        Type::JSON | Type::JSONB => match raw {
+            Some(raw) => Value::Text(json_text(ty, raw)?),
+            None => Value::Null,
+        },
         Type::BYTEA => get!(Vec<u8>, Value::Bytes),
         Type::DATE => get!(chrono::NaiveDate, Value::Date),
         Type::TIME => get!(chrono::NaiveTime, Value::Time),
         Type::TIMESTAMP => get!(chrono::NaiveDateTime, Value::DateTime),
         Type::TIMESTAMPTZ => get!(chrono::DateTime<chrono::Utc>, Value::DateTimeUtc),
         Type::UUID => get!(Uuid, Value::Uuid),
-        _ => {
-            return Err(Error::UnsupportedType(format!(
-                "{ty} (column {})",
-                row.columns()[i].name()
-            )));
-        }
+        // The binary format of an enum is its label.
+        _ if matches!(ty.kind(), Kind::Enum(_)) => match raw {
+            Some(raw) => Value::Text(
+                std::str::from_utf8(raw)
+                    .map_err(|e| Decoded::Failed(e.into()))?
+                    .to_owned(),
+            ),
+            None => Value::Null,
+        },
+        _ => return Err(Decoded::Unsupported),
     })
 }
 
@@ -198,5 +280,54 @@ mod tests {
             "public".into(),
         );
         assert_eq!(bind(Value::I64(7), key).unwrap(), 7_i32.to_be_bytes());
+    }
+
+    fn domain(base: Type) -> Type {
+        Type::new("dom".into(), 90002, Kind::Domain(base), "public".into())
+    }
+
+    #[test]
+    fn jsonb_is_written_with_a_version_byte() {
+        assert_eq!(
+            bind(Value::Text("{}".into()), Type::JSONB).unwrap(),
+            b"\x01{}"
+        );
+        assert_eq!(
+            bind(Value::Text("{}".into()), domain(Type::JSONB)).unwrap(),
+            b"\x01{}"
+        );
+    }
+
+    #[test]
+    fn domains_enums_and_json_are_read_as_their_base() {
+        let text = |v: Option<&[u8]>, ty: &Type| match decode(ty, v) {
+            Ok(v) => v,
+            Err(_) => panic!("decode failed for {ty}"),
+        };
+        assert_eq!(
+            text(Some(b"hi"), &domain(Type::TEXT)),
+            Value::Text("hi".into())
+        );
+        assert_eq!(
+            text(Some(&7_i32.to_be_bytes()), &domain(domain(Type::INT4))),
+            Value::I32(7)
+        );
+        assert_eq!(text(None, &domain(Type::TEXT)), Value::Null);
+        let mood = Type::new("mood".into(), 90000, Kind::Enum(vec![]), "public".into());
+        assert_eq!(text(Some(b"ok"), &mood), Value::Text("ok".into()));
+        assert_eq!(text(Some(b"{}"), &Type::JSON), Value::Text("{}".into()));
+        assert_eq!(
+            text(Some(b"\x01{\"a\":1}"), &Type::JSONB),
+            Value::Text("{\"a\":1}".into())
+        );
+        assert_eq!(
+            text(Some(b"\x01[]"), &domain(Type::JSONB)),
+            Value::Text("[]".into())
+        );
+        assert!(decode(&Type::JSONB, Some(b"\x02{}")).is_err());
+        assert!(matches!(
+            decode(&Type::INT4_ARRAY, Some(b"")),
+            Err(Decoded::Unsupported)
+        ));
     }
 }

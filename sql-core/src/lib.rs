@@ -40,7 +40,7 @@ pub use statement::{Query, Update};
 pub use transaction::{
     IsolationLevel, Transaction, TransactionOptions, TxState, reset_transaction,
 };
-pub use value::Value;
+pub use value::{NullKind, Value, ValueType};
 
 pub use chrono;
 pub use futures_util::future::BoxFuture;

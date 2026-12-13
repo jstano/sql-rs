@@ -1,4 +1,4 @@
-use crate::Value;
+use crate::{NullKind, Value};
 use std::borrow::Cow;
 
 /// How Rust `bool`s are written to the database.
@@ -23,9 +23,18 @@ impl BooleanMode {
         }
     }
 
+    /// The NULL type a bool column has in this mode.
+    fn null_kind(self) -> NullKind {
+        match self {
+            BooleanMode::Native => NullKind::Bool,
+            BooleanMode::YN | BooleanMode::YesNo => NullKind::Text,
+        }
+    }
+
     fn apply(self, value: &mut Value) {
         match value {
             Value::Bool(b) => *value = self.convert(*b),
+            Value::TypedNull(NullKind::Bool) => *value = Value::TypedNull(self.null_kind()),
             Value::List(items) => items.iter_mut().for_each(|v| self.apply(v)),
             _ => {}
         }
@@ -123,6 +132,26 @@ macro_rules! params {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bool_nulls_follow_mode() {
+        let build =
+            || params! { "a" => None::<bool>, "b" => vec![None::<bool>], "c" => None::<i32> };
+        let mut p = build();
+        p.apply_boolean_mode(BooleanMode::YN);
+        assert_eq!(p.get("a"), Some(&Value::TypedNull(NullKind::Text)));
+        assert_eq!(
+            p.get("b"),
+            Some(&Value::List(vec![Value::TypedNull(NullKind::Text)]))
+        );
+        assert_eq!(p.get("c"), Some(&Value::TypedNull(NullKind::I32)));
+        let mut p = build();
+        p.apply_boolean_mode(BooleanMode::YesNo);
+        assert_eq!(p.get("a"), Some(&Value::TypedNull(NullKind::Text)));
+        let mut p = build();
+        p.apply_boolean_mode(BooleanMode::Native);
+        assert_eq!(p.get("a"), Some(&Value::TypedNull(NullKind::Bool)));
+    }
 
     #[test]
     fn booleans_follow_mode() {

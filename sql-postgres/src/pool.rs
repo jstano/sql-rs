@@ -82,7 +82,12 @@ impl ConnectionManager for PostgresManager {
         if self.is_closed(conn) {
             return Err(Error::driver(io::Error::from(io::ErrorKind::NotConnected)));
         }
-        Ok(())
+        // The client only notices a dead socket when it reads or writes it.
+        conn.client
+            .simple_query("")
+            .await
+            .map(drop)
+            .map_err(Error::driver)
     }
 
     fn is_closed(&self, conn: &mut PostgresConnection) -> bool {

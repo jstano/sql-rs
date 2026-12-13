@@ -6,7 +6,7 @@ use sql_core::{Decimal, Error, Result, Value};
 /// as text in the form SQLite's own date functions use (UTC for zoned timestamps).
 pub fn bind(value: Value) -> Result<SqliteValue> {
     Ok(match value {
-        Value::Null => SqliteValue::Null,
+        Value::Null | Value::TypedNull(_) => SqliteValue::Null,
         Value::Bool(v) => SqliteValue::Integer(v.into()),
         Value::I16(v) => SqliteValue::Integer(v.into()),
         Value::I32(v) => SqliteValue::Integer(v.into()),

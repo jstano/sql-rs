@@ -24,6 +24,72 @@ pub enum Value {
     Uuid(Uuid),
     /// A collection; expands to `$1, $2, $3` in an `in (:name)` clause.
     List(Vec<Value>),
+    /// A NULL that remembers its SQL type. `None::<T>` binds as this, because SQL Server
+    /// will not convert an untyped (nvarchar) NULL to `varbinary` and other types.
+    /// [`Value::Null`] stays the untyped NULL (what result rows contain).
+    TypedNull(NullKind),
+}
+
+/// The SQL type of a [`Value::TypedNull`]; one entry per scalar [`Value`] variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NullKind {
+    Bool,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+    Decimal,
+    Text,
+    Bytes,
+    Date,
+    Time,
+    DateTime,
+    DateTimeUtc,
+    Uuid,
+}
+
+/// A type that knows what NULL of its SQL type looks like, so `Option<T>` can bind
+/// `None` as a typed NULL. Implemented for every type with `Into<Value>` in this crate.
+///
+/// A user type with only `impl From<MyType> for Value` must also write
+/// `impl ValueType for MyType {}` to be usable as `Option<MyType>`; the default is the
+/// untyped [`Value::Null`].
+pub trait ValueType: Into<Value> {
+    /// The value `None::<Self>` binds as.
+    const NULL: Value = Value::Null;
+}
+
+impl Value {
+    /// The variant name, without the contents (so it is safe to log). Bytes and lists
+    /// also report their size.
+    /// True for [`Value::Null`] and every [`Value::TypedNull`].
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null | Value::TypedNull(_))
+    }
+
+    pub(crate) fn kind(&self) -> String {
+        match self {
+            Value::Null => "Null".into(),
+            Value::Bool(_) => "Bool".into(),
+            Value::I16(_) => "I16".into(),
+            Value::I32(_) => "I32".into(),
+            Value::I64(_) => "I64".into(),
+            Value::F32(_) => "F32".into(),
+            Value::F64(_) => "F64".into(),
+            Value::Decimal(_) => "Decimal".into(),
+            Value::Text(_) => "Text".into(),
+            Value::Bytes(b) => format!("Bytes({} bytes)", b.len()),
+            Value::Date(_) => "Date".into(),
+            Value::Time(_) => "Time".into(),
+            Value::DateTime(_) => "DateTime".into(),
+            Value::DateTimeUtc(_) => "DateTimeUtc".into(),
+            Value::Uuid(_) => "Uuid".into(),
+            Value::List(l) => format!("List({} items)", l.len()),
+            Value::TypedNull(k) => format!("Null({k:?})"),
+        }
+    }
 }
 
 macro_rules! impl_from {
@@ -48,9 +114,33 @@ impl From<u32> for Value {
     }
 }
 
-impl<T: Into<Value>> From<Option<T>> for Value {
+macro_rules! impl_value_type {
+    ($($ty:ty => $kind:ident),* $(,)?) => {$(
+        impl ValueType for $ty {
+            const NULL: Value = Value::TypedNull(NullKind::$kind);
+        }
+    )*};
+}
+
+impl_value_type! {
+    bool => Bool, i16 => I16, i32 => I32, i64 => I64, u32 => I64, f32 => F32, f64 => F64,
+    Decimal => Decimal, String => Text, &str => Text, &String => Text,
+    Vec<u8> => Bytes, &[u8] => Bytes,
+    NaiveDate => Date, NaiveTime => Time, NaiveDateTime => DateTime,
+    DateTime<Utc> => DateTimeUtc, Uuid => Uuid,
+}
+
+/// A list has no single SQL type; `None` is the untyped NULL.
+impl<T: Into<Value>> ValueType for Vec<T> {}
+
+impl<T: ValueType> ValueType for Option<T> {
+    const NULL: Value = T::NULL;
+}
+
+/// `None` becomes a NULL of `T`'s SQL type (see [`ValueType`]).
+impl<T: ValueType> From<Option<T>> for Value {
     fn from(v: Option<T>) -> Self {
-        v.map_or(Value::Null, Into::into)
+        v.map_or(T::NULL, Into::into)
     }
 }
 
@@ -70,7 +160,7 @@ where
 
     fn try_from(value: Value) -> Result<Self> {
         match value {
-            Value::Null => Ok(None),
+            Value::Null | Value::TypedNull(_) => Ok(None),
             v => T::try_from(v).map(Some),
         }
     }
@@ -280,7 +370,8 @@ mod tests {
     #[test]
     fn options_lists_and_bytes() {
         assert_eq!(Option::<i32>::try_from(Value::Null).unwrap(), None);
-        assert_eq!(Value::from(None::<i32>), Value::Null);
+        assert_eq!(Value::from(None::<i32>), Value::TypedNull(NullKind::I32));
+        assert_eq!(Value::from(Some(3_i32)), Value::I32(3));
         assert_eq!(
             Value::from(vec![1_i64, 2]),
             Value::List(vec![Value::I64(1), Value::I64(2)])
@@ -290,5 +381,70 @@ mod tests {
             Value::from(vec!["a", "b"]),
             Value::List(vec![Value::Text("a".into()), Value::Text("b".into())])
         );
+    }
+
+    #[test]
+    fn none_carries_the_sql_type() {
+        use NullKind as K;
+        let t = |v: Value, k| assert_eq!(v, Value::TypedNull(k));
+        t(None::<bool>.into(), K::Bool);
+        t(None::<i16>.into(), K::I16);
+        t(None::<i32>.into(), K::I32);
+        t(None::<i64>.into(), K::I64);
+        t(None::<u32>.into(), K::I64);
+        t(None::<f32>.into(), K::F32);
+        t(None::<f64>.into(), K::F64);
+        t(None::<Decimal>.into(), K::Decimal);
+        t(None::<String>.into(), K::Text);
+        t(None::<&str>.into(), K::Text);
+        t(None::<&String>.into(), K::Text);
+        t(None::<Vec<u8>>.into(), K::Bytes);
+        t(None::<&[u8]>.into(), K::Bytes);
+        t(None::<NaiveDate>.into(), K::Date);
+        t(None::<NaiveTime>.into(), K::Time);
+        t(None::<NaiveDateTime>.into(), K::DateTime);
+        t(None::<DateTime<Utc>>.into(), K::DateTimeUtc);
+        t(None::<Uuid>.into(), K::Uuid);
+    }
+
+    #[test]
+    fn nested_options_and_lists() {
+        assert_eq!(
+            Value::from(None::<Option<i32>>),
+            Value::TypedNull(NullKind::I32)
+        );
+        assert_eq!(
+            Value::from(Some(None::<i32>)),
+            Value::TypedNull(NullKind::I32)
+        );
+        assert_eq!(Value::from(Some(Some(4_i32))), Value::I32(4));
+        // A list has no single SQL type.
+        assert_eq!(Value::from(None::<Vec<i64>>), Value::Null);
+        assert_eq!(
+            Value::from(vec![None::<i32>, Some(1)]),
+            Value::List(vec![Value::TypedNull(NullKind::I32), Value::I32(1)])
+        );
+    }
+
+    #[test]
+    fn typed_null_reads_as_none_and_is_null() {
+        let v = Value::TypedNull(NullKind::Bytes);
+        assert!(v.is_null() && Value::Null.is_null() && !Value::I32(0).is_null());
+        assert_eq!(Option::<Vec<u8>>::try_from(v.clone()).unwrap(), None);
+        assert!(Vec::<u8>::try_from(v.clone()).is_err());
+        assert_eq!(v.kind(), "Null(Bytes)");
+    }
+
+    #[test]
+    fn user_types_can_opt_into_untyped_null() {
+        struct Id(i32);
+        impl From<Id> for Value {
+            fn from(v: Id) -> Self {
+                Value::I32(v.0)
+            }
+        }
+        impl ValueType for Id {}
+        assert_eq!(Value::from(None::<Id>), Value::Null);
+        assert_eq!(Value::from(Some(Id(2))), Value::I32(2));
     }
 }

@@ -22,8 +22,16 @@ pub enum Error {
     NoSuchColumn(String),
 
     /// A value could not be converted to the requested Rust type.
-    #[error("cannot convert {from} to {to}")]
-    Conversion { from: String, to: &'static str },
+    ///
+    /// `from` is the kind of the value (for example `Text` or `Bytes(12 bytes)`), never
+    /// its contents. `column` is the column name (or `#index` when read by position)
+    /// when the value came from a [`Row`](crate::Row).
+    #[error("cannot convert {} to {to}", conversion_source(.column, .from))]
+    Conversion {
+        column: Option<String>,
+        from: String,
+        to: &'static str,
+    },
 
     /// A database column type this library cannot read yet.
     #[error("unsupported column type: {0}")]
@@ -61,8 +69,56 @@ impl Error {
 
     pub(crate) fn conversion(from: &crate::Value, to: &'static str) -> Self {
         Error::Conversion {
-            from: format!("{from:?}"),
+            column: None,
+            from: from.kind(),
             to,
         }
+    }
+
+    /// Names the column in a conversion error that does not have one yet.
+    pub(crate) fn in_column(self, name: impl FnOnce() -> String) -> Self {
+        match self {
+            Error::Conversion {
+                column: None,
+                from,
+                to,
+            } => Error::Conversion {
+                column: Some(name()),
+                from,
+                to,
+            },
+            other => other,
+        }
+    }
+}
+
+fn conversion_source(column: &Option<String>, from: &str) -> String {
+    match column {
+        Some(column) if column.starts_with('#') => format!("column {column} ({from})"),
+        Some(column) => format!("column \"{column}\" ({from})"),
+        None => from.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Error, Value};
+
+    #[test]
+    fn conversion_reports_kind_not_contents() {
+        let err = Error::conversion(&Value::Bytes(vec![7; 1000]), "i64");
+        assert_eq!(err.to_string(), "cannot convert Bytes(1000 bytes) to i64");
+        let err = Error::conversion(&Value::Text("secret".into()), "i64");
+        assert_eq!(err.to_string(), "cannot convert Text to i64");
+    }
+
+    #[test]
+    fn conversion_names_the_column() {
+        let err = Error::conversion(&Value::Text("secret".into()), "i64")
+            .in_column(|| "amount".to_string());
+        assert_eq!(
+            err.to_string(),
+            "cannot convert column \"amount\" (Text) to i64"
+        );
     }
 }
