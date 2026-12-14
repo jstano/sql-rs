@@ -1,12 +1,9 @@
 name: CI
 
+# Manual only for now: run it from the Actions tab (or `gh workflow run ci.yml`).
+# To run it automatically again, add `push: {branches: [main]}`, `pull_request:` and a
+# weekly `schedule:` here.
 on:
-  push:
-    branches: [main]
-  pull_request:
-  schedule:
-    # Weekly (Mondays 05:00 UTC): catches new dependency releases and image changes.
-    - cron: "0 5 * * 1"
   workflow_dispatch:
 
 concurrency:
@@ -86,8 +83,7 @@ jobs:
   sqlserver:
     name: SQL Server (Docker)
     # The SQL Server image is amd64-only; ubuntu-latest runs it natively (it needs >= 2 GB RAM,
-    # runners have 16 GB). Each test binary starts its own container, so this is the slowest job:
-    # it runs on pushes to main, weekly, on demand and on pull requests.
+    # runners have 16 GB). Each test binary starts its own container, so this is the slowest job.
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:

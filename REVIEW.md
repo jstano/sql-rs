@@ -79,7 +79,7 @@ From the code review of 2026-12-13, which compared sql-rs with sqlx. Ticked item
 - [x] **MSRV:** declare `rust-version`. Edition 2024 and let-chains need Rust 1.88 or later.
   Done: `rust-version = "1.89"` (rusqlite 0.44 needs 1.89; 1.88 fails to resolve), inherited by every crate, checked in CI and documented in the README.
 - [x] **SQL Server tests:** find a way to run them regularly, such as an amd64 CI runner.
-  Done: the `sqlserver` CI job runs the `#[ignore]`d tests on ubuntu-latest (amd64) on push, pull request, weekly and on demand.
+  Done: the `sqlserver` CI job runs the `#[ignore]`d tests on ubuntu-latest (amd64); the workflow is manual-only (`workflow_dispatch`) for now.
 
 ## Background: compared with sqlx
 

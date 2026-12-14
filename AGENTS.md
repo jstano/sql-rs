@@ -61,7 +61,7 @@ cargo doc --workspace --open
 cargo make coverage
 ```
 
-**CI** (`.github/workflows/ci.yml`, GitHub Actions, ubuntu-latest): `check` (fmt, clippy with and without `--all-features`, `cargo test --workspace`, docs with `-D warnings`), `features` (`sql-rs` with no features and each backend alone), `msrv` (`cargo check --workspace --all-features` on 1.89), `postgres` (Docker tests, `RUN_DOCKER_TESTS=1`) and `sqlserver` (the `#[ignore]`d SQL Server tests). It runs on push to main, pull requests, weekly (Monday cron) and `workflow_dispatch`.
+**CI** (`.github/workflows/ci.yml`, GitHub Actions, ubuntu-latest): `check` (fmt, clippy with and without `--all-features`, `cargo test --workspace`, docs with `-D warnings`), `features` (`sql-rs` with no features and each backend alone), `msrv` (`cargo check --workspace --all-features` on 1.89), `postgres` (Docker tests, `RUN_DOCKER_TESTS=1`) and `sqlserver` (the `#[ignore]`d SQL Server tests). It runs only when started by hand (`workflow_dispatch`: the Actions tab or `gh workflow run ci.yml`); push, pull request and schedule triggers are disabled for now.
 
 **MSRV: 1.89**, set once as `rust-version` in `[workspace.package]` and inherited by every crate. Edition 2024 needs 1.85 and let-chains 1.88, but `rusqlite` 0.44 (and `uuid` 1.29) need 1.89, so that is the floor. Verify with `cargo +1.89 check --workspace --all-features --all-targets`. When raising it, change `Cargo.toml`, the `msrv` job (the toolchain tag and the job name) and the README together.
 
