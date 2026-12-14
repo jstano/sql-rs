@@ -1,5 +1,7 @@
 # sql-rs
 
+[![CI](https://github.com/jstano/sql-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/jstano/sql-rs/actions/workflows/ci.yml)
+
 A simple async SQL wrapper for PostgreSQL, SQL Server and SQLite, modelled on the Java
 `platform-spring-jdbc` library: named `:parameters`, fluent statements, row mapping,
 a boolean mode, and closure-based transactions.
@@ -7,11 +9,11 @@ a boolean mode, and closure-based transactions.
 | Crate | Purpose |
 | --- | --- |
 | `sql-core` | `Executor`, `Query`, `Update`, `Transaction`, `Value`, `Row`, `Params`, `:name` rewriting |
-| `sql-macros` | `#[derive(FromRow)]`, `#[derive(IntoParams)]` |
+| `sql-macros` | `#[derive(FromRow)]`, `#[derive(IntoParams)]`, `#[derive(SqlType)]` |
 | `sql-postgres` | `PostgresConnection` + `PostgresPool` (tokio-postgres) |
 | `sql-sqlserver` | `SqlServerConnection` + `SqlServerPool` (tiberius) |
 | `sql-sqlite` | `SqliteConnection` + `SqlitePool` (rusqlite, bundled SQLite) |
-| `sql-rs` | Facade re-exporting the above (features `postgres`, `sqlite`, `sqlserver`; none on by default) |
+| `sql-rs` | Facade re-exporting the above (features `postgres`, `sqlite`, `sqlserver`; none on by default; optional `time` and `json` add `time` crate and `serde_json` / `Json<T>` values) |
 
 Turn on the databases you use:
 
@@ -41,6 +43,10 @@ let items: Vec<Item> = db
     .param("active", true)
     .fetch_all()
     .await?;
+
+// `#[derive(SqlType)]` makes a newtype (`struct UserId(i64);`) or a fieldless enum
+// (text, or an integer with `#[repr(i32)]`) usable as a column and a parameter.
+// `FromRow` also takes `rename_all`, `default`, `flatten` and `try_from`.
 
 // Stream large results; scalars and tuples work too.
 let mut rows = db.query_scalar::<i64>("select id from item").fetch();
@@ -80,6 +86,27 @@ string. On SQL Server use `init_sql` for `SET` statements: a `SET` issued throug
 `update` does not outlive the call. A connection returned with a transaction open is
 rolled back immediately.
 
+### SQL Server connections
+
+`SqlServerManager::new(ado_string)` or `SqlServerManager::from_config(tiberius::Config)`
+(the config is cloned for each connection; `sql_rs::sqlserver::tiberius` is re-exported).
+
+- **Azure SQL** redirects a login to the node serving the database; it is followed
+  automatically (at most twice).
+- **Named instances:** `Server=host\\INSTANCE` in an ADO string, or `Config::instance_name`.
+  The instance is looked up through SQL Browser, a UDP request to port 1434 of the host
+  (or to the config's port, if one is set), so that port must be reachable. A URL cannot
+  hold a backslash; build the manager yourself and use `AnyManager::from(manager)`.
+- **Azure AD:** `SqlServerManager::with_aad_token_provider(|| async { Ok(token) })` is
+  called for every new connection, so the pool never uses an expired token (they last
+  about an hour). Use `SqlServerConnection::connect_with_aad_token(config, token)` for a
+  single connection. You supply the token (Azure SDK, managed identity, ...).
+- **Windows authentication** is opt-in: feature `sqlserver-winauth` (SSPI, Windows) and
+  `AuthMethod::Integrated`, or `Integrated Security=true` in an ADO string. On Unix,
+  `sqlserver-gssapi` enables Kerberos `AuthMethod::Integrated`; it needs the system
+  GSSAPI library (MIT Kerberos or Heimdal) and headers to build. NTLM with a user name
+  and password on Unix (tiberius' `sspi-rs`) is not offered.
+
 ## SQLite
 
 SQLite is meant mainly for tests. To use it only in yours:
@@ -99,7 +126,7 @@ let pool = SqlitePool::builder(SqliteManager::new("app.db"))
 
 - SQLite is bundled, so building needs a C compiler. It enforces foreign keys by default.
 - Use a file with a pool: every connection to `":memory:"` is a separate database.
-- Dates, times and UUIDs are stored as text, zoned timestamps as UTC.
+- Dates, times and UUIDs are stored as text, `DateTime<Utc>` as UTC and `DateTime<FixedOffset>` as RFC 3339 with its offset.
 - Decimals are stored as numbers when a double holds them exactly, else as text. A
   `numeric` column still rounds long values to a double; use a `text` column to keep them.
 - For a transaction that will write, use `begin_with` and
@@ -186,6 +213,11 @@ cargo test --workspace
 RUN_DOCKER_TESTS=1 cargo test -p sql-rs --test integration
 RUN_DOCKER_TESTS=1 cargo test -p sql-rs --test integration -- --ignored   # SQL Server
 ```
+
+## Minimum supported Rust version
+
+The MSRV is **Rust 1.89** (edition 2024; `rusqlite` 0.44 sets the floor). CI checks it on every
+change, and raising it is noted in the changelog.
 
 ## Changes
 

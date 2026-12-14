@@ -12,6 +12,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 authors = ["Jeff Stano <jeff@stano.com>"]
 description = "A set of tools for working with SQL"
 license = "MIT OR Apache-2.0"
@@ -32,7 +33,10 @@ bb8 = "0.9"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 chrono = "0.4"
 rust_decimal = "1"
+serde = "1"
+serde_json = "1"
 thiserror = "2"
+time = "0.3"
 tokio = "1"
 tracing = "0.1"
 uuid = "1"

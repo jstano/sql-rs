@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly (Mondays 05:00 UTC): catches new dependency releases and image changes.
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: fmt, clippy, test, docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # `--all-features` includes `sqlserver-gssapi` (Kerberos), whose libgssapi binding
+      # needs the GSSAPI headers.
+      - run: sudo apt-get update && sudo apt-get install -y libkrb5-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo doc --workspace --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  features:
+    name: feature matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p sql-rs --no-default-features
+      - run: cargo check -p sql-rs --no-default-features --features postgres
+      - run: cargo check -p sql-rs --no-default-features --features sqlite
+      - run: cargo check -p sql-rs --no-default-features --features sqlserver
+
+  msrv:
+    name: MSRV (1.89)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # `--all-features` includes `sqlserver-gssapi` (Kerberos), whose libgssapi binding
+      # needs the GSSAPI headers.
+      - run: sudo apt-get update && sudo apt-get install -y libkrb5-dev
+      # Keep in step with `rust-version` in Cargo.toml.
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-features
+
+  postgres:
+    name: PostgreSQL (Docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # `--all-features` includes `sqlserver-gssapi` (Kerberos), whose libgssapi binding
+      # needs the GSSAPI headers.
+      - run: sudo apt-get update && sudo apt-get install -y libkrb5-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p sql-rs --all-features --tests
+        env:
+          RUN_DOCKER_TESTS: "1"
+
+  sqlserver:
+    name: SQL Server (Docker)
+    # The SQL Server image is amd64-only; ubuntu-latest runs it natively (it needs >= 2 GB RAM,
+    # runners have 16 GB). Each test binary starts its own container, so this is the slowest job:
+    # it runs on pushes to main, weekly, on demand and on pull requests.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      # `--all-features` includes `sqlserver-gssapi` (Kerberos), whose libgssapi binding
+      # needs the GSSAPI headers.
+      - run: sudo apt-get update && sudo apt-get install -y libkrb5-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p sql-rs --all-features --tests -- --ignored
+        env:
+          RUN_DOCKER_TESTS: "1"

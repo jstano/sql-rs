@@ -23,6 +23,8 @@ pub struct ColumnPlan {
     columns: Option<Arc<[String]>>,
     indices: Vec<Option<usize>>,
     builds: usize,
+    /// One sub-plan per `#[sql(flatten)]` field, in field order.
+    children: Vec<ColumnPlan>,
 }
 
 impl ColumnPlan {
@@ -49,6 +51,15 @@ impl ColumnPlan {
             .extend(names.iter().map(|name| row.position(name)));
         self.columns = Some(Arc::clone(row.columns_arc()));
         self.builds += 1;
+    }
+
+    /// The plan of the `n`th `#[sql(flatten)]` field. The nested type resolves its own
+    /// columns against the row, so it rebuilds exactly when the row's columns change.
+    pub fn child(&mut self, n: usize) -> &mut ColumnPlan {
+        if self.children.len() <= n {
+            self.children.resize_with(n + 1, ColumnPlan::default);
+        }
+        &mut self.children[n]
     }
 
     pub(crate) fn index(&self, field: usize) -> Option<usize> {

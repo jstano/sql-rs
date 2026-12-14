@@ -74,7 +74,7 @@ pub enum AnyConnection {
 }
 
 impl AnyConnection {
-    /// Connects to the database named by `url` (see the [module docs](self)).
+    /// Connects to the database named by `url` (see the module docs).
     pub async fn connect(url: &str) -> Result<Self> {
         AnyManager::from_url(url)?.connect().await
     }
@@ -158,7 +158,7 @@ pub enum AnyManager {
 }
 
 impl AnyManager {
-    /// Picks the backend from the scheme of `url` (see the [module docs](self)). Does
+    /// Picks the backend from the scheme of `url` (see the module docs). Does
     /// not connect.
     pub fn from_url(url: &str) -> Result<Self> {
         match parse_url(url)? {

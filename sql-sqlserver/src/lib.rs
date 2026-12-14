@@ -1,5 +1,6 @@
 //! SQL Server backend for sql-rs, built on `tiberius`.
 
+mod connect;
 mod convert;
 mod error;
 mod pool;
@@ -11,7 +12,7 @@ use sql_core::{BooleanMode, Dialect, Error, Executor, Result, Row, RowStream, Tx
 use std::sync::Arc;
 use tiberius::{AuthMethod, Client, Config, EncryptionLevel, Query, QueryItem};
 use tokio::net::TcpStream;
-use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+use tokio_util::compat::Compat;
 
 pub use pool::{SqlServerManager, SqlServerPool};
 pub use tiberius;
@@ -77,15 +78,28 @@ impl SqlServerConnection {
         Self::connect_with(config).await
     }
 
+    /// Connects over TCP with a tiberius [`Config`].
+    ///
+    /// - A named instance (`Config::instance_name`, or `Server=host\\INSTANCE` in an
+    ///   ADO string) is resolved through SQL Browser: a UDP request to port 1434 of
+    ///   the host (or to the config's port, if one is set), which must be reachable.
+    /// - Azure SQL answers a login with a redirect to the node that serves the
+    ///   database (`tiberius::error::Error::Routing`). It is followed (at most
+    ///   twice) by reconnecting to the host and port it names.
     pub async fn connect_with(config: Config) -> Result<Self> {
-        let tcp = TcpStream::connect(config.get_addr())
-            .await
-            .map_err(Error::driver)?;
-        tcp.set_nodelay(true).map_err(Error::driver)?;
-        let client = Client::connect(config, tcp.compat_write())
+        let client = connect::connect_tcp(config)
             .await
             .map_err(error::db_error)?;
         Ok(Self::new(client))
+    }
+
+    /// Like [`connect_with`](Self::connect_with), authenticating with an Azure AD
+    /// (Entra ID) access token for the `https://database.windows.net/` resource.
+    /// The caller obtains the token; it expires after about an hour, so for a
+    /// pool use [`SqlServerManager::with_aad_token_provider`] instead.
+    pub async fn connect_with_aad_token(mut config: Config, token: impl ToString) -> Result<Self> {
+        config.authentication(AuthMethod::aad_token(token));
+        Self::connect_with(config).await
     }
 
     /// Convenience config for the common host/user/password case.

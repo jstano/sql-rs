@@ -6,6 +6,7 @@ homepage.workspace = true
 repository.workspace = true
 license.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 version.workspace = true
 keywords.workspace = true
 
@@ -15,6 +16,12 @@ default = []
 postgres = ["dep:sql-postgres"]
 sqlite = ["dep:sql-sqlite"]
 sqlserver = ["dep:sql-sqlserver"]
+# SQL Server authentication extras (see the `sql-sqlserver` features).
+sqlserver-winauth = ["sqlserver", "sql-sqlserver/winauth"]
+sqlserver-gssapi = ["sqlserver", "sql-sqlserver/integrated-auth-gssapi"]
+# `time` crate types and `serde_json` / `Json<T>` as values.
+time = ["sql-core/time"]
+json = ["sql-core/json"]
 
 [dependencies]
 sql-core.workspace = true
@@ -25,10 +32,12 @@ sql-sqlserver = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Turns every backend on for the integration tests.
-sql-rs = { path = ".", features = ["postgres", "sqlite", "sqlserver"] }
+sql-rs = { path = ".", features = ["postgres", "sqlite", "sqlserver", "time", "json"] }
 native-tls = "0.2"
 postgres-native-tls = "0.5"
 futures-util.workspace = true
+time = { workspace = true, features = ["macros"] }
+serde = { workspace = true, features = ["derive"] }
 tracing.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }
 testcontainers = "0.23"

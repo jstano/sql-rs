@@ -1,7 +1,7 @@
 use bytes_compat::BytesMut;
 #[cfg(test)]
 use sql_core::NullKind;
-use sql_core::{Decimal, Error, Result, Uuid, Value};
+use sql_core::{Decimal, Error, Interval, IpNetwork, Result, Uuid, Value};
 use std::error::Error as StdError;
 use tokio_postgres::types::{FromSql, IsNull, Kind, ToSql, Type, to_sql_checked};
 
@@ -45,8 +45,33 @@ fn text_param(v: &String, ty: &Type, out: &mut BytesMut) -> std::result::Result<
             Ok(IsNull::No)
         }
         _ if matches!(ty.kind(), Kind::Enum(_)) => v.to_sql(ty, out),
+        Type::INET | Type::CIDR => network_param(&v.parse()?, ty, out),
         _ => v.to_sql_checked(ty, out),
     }
+}
+
+fn network_param(
+    n: &IpNetwork,
+    ty: &Type,
+    out: &mut BytesMut,
+) -> std::result::Result<IsNull, BoxError> {
+    if !matches!(*ty, Type::INET | Type::CIDR) {
+        return Err(format!("cannot bind an IP network to {ty}").into());
+    }
+    out.extend_from_slice(&n.to_pg_bytes(*ty == Type::CIDR));
+    Ok(IsNull::No)
+}
+
+fn interval_param(
+    i: &Interval,
+    ty: &Type,
+    out: &mut BytesMut,
+) -> std::result::Result<IsNull, BoxError> {
+    if *ty != Type::INTERVAL {
+        return Err(format!("cannot bind an interval to {ty}").into());
+    }
+    out.extend_from_slice(&i.to_be_bytes());
+    Ok(IsNull::No)
 }
 
 impl ToSql for PgParam<'_> {
@@ -89,7 +114,15 @@ impl ToSql for PgParam<'_> {
                 Type::TIMESTAMP => v.naive_utc().to_sql(ty, out),
                 _ => v.to_sql_checked(ty, out),
             },
+            // PostgreSQL stores the instant, not the offset: UTC for `timestamp` too, as
+            // for `DateTimeUtc`.
+            Value::DateTimeOffset(v) => match *ty {
+                Type::TIMESTAMP => v.naive_utc().to_sql(ty, out),
+                _ => v.to_utc().to_sql_checked(ty, out),
+            },
             Value::Uuid(v) => v.to_sql_checked(ty, out),
+            Value::Interval(v) => interval_param(v, ty, out),
+            Value::Inet(v) => network_param(v, ty, out),
             Value::List(_) => Err("list parameters must be expanded before binding".into()),
             // Each element is adapted to the element type the server inferred, so an
             // `Array<i32>` binds to `bigint[]`; the slice impl rejects a non-array type.
@@ -166,6 +199,12 @@ enum Decoded {
     Failed(BoxError),
 }
 
+impl From<&str> for Decoded {
+    fn from(e: &str) -> Self {
+        Decoded::Failed(e.into())
+    }
+}
+
 impl From<BoxError> for Decoded {
     fn from(e: BoxError) -> Self {
         Decoded::Failed(e)
@@ -178,6 +217,12 @@ fn decode(ty: &Type, raw: Option<&[u8]>) -> std::result::Result<Value, Decoded> 
     let mut ty = ty;
     while let Kind::Domain(base) = ty.kind() {
         ty = base;
+    }
+    if let Kind::Array(elem) = ty.kind() {
+        return match raw {
+            Some(raw) => decode_array(elem, raw),
+            None => Ok(Value::Null),
+        };
     }
     macro_rules! get {
         ($t:ty, $wrap:expr) => {
@@ -207,6 +252,16 @@ fn decode(ty: &Type, raw: Option<&[u8]>) -> std::result::Result<Value, Decoded> 
         Type::TIMESTAMP => get!(chrono::NaiveDateTime, Value::DateTime),
         Type::TIMESTAMPTZ => get!(chrono::DateTime<chrono::Utc>, Value::DateTimeUtc),
         Type::UUID => get!(Uuid, Value::Uuid),
+        Type::INTERVAL => match raw {
+            Some(raw) => {
+                Value::Interval(Interval::from_be_bytes(raw).ok_or("invalid interval length")?)
+            }
+            None => Value::Null,
+        },
+        Type::INET | Type::CIDR => match raw {
+            Some(raw) => Value::Inet(IpNetwork::from_pg_bytes(raw).ok_or("invalid inet value")?),
+            None => Value::Null,
+        },
         // The binary format of an enum is its label.
         _ if matches!(ty.kind(), Kind::Enum(_)) => match raw {
             Some(raw) => Value::Text(
@@ -218,6 +273,65 @@ fn decode(ty: &Type, raw: Option<&[u8]>) -> std::result::Result<Value, Decoded> 
         },
         _ => return Err(Decoded::Unsupported),
     })
+}
+
+/// Reads a big-endian `i32` from the front of `raw`.
+fn take_i32(raw: &mut &[u8]) -> std::result::Result<i32, BoxError> {
+    let (head, rest) = raw.split_first_chunk::<4>().ok_or("truncated array")?;
+    *raw = rest;
+    Ok(i32::from_be_bytes(*head))
+}
+
+/// Decodes the binary form of an array: dimension count, a has-nulls flag, the element
+/// type, a length and lower bound per dimension, then each element as a length (-1 for
+/// NULL) and its own binary value. Elements decode as the element type; a
+/// multi-dimensional array becomes nested [`Value::Array`]s (lower bounds are dropped).
+fn decode_array(elem: &Type, mut raw: &[u8]) -> std::result::Result<Value, Decoded> {
+    let ndim = take_i32(&mut raw)?;
+    let _has_null = take_i32(&mut raw)?;
+    let _elem_oid = take_i32(&mut raw)?;
+    if !(0..=6).contains(&ndim) {
+        return Err(Decoded::Failed("invalid array dimension count".into()));
+    }
+    let mut dims = Vec::new();
+    for _ in 0..ndim {
+        let len = usize::try_from(take_i32(&mut raw)?).map_err(|_| "invalid array length")?;
+        take_i32(&mut raw)?; // lower bound
+        dims.push(len);
+    }
+    if dims.is_empty() || dims.contains(&0) {
+        return Ok(Value::Array(vec![]));
+    }
+    // Each element takes at least 4 bytes, which bounds a corrupt length.
+    let total = dims
+        .iter()
+        .try_fold(1_usize, |n, d| n.checked_mul(*d))
+        .filter(|n| n.saturating_mul(4) <= raw.len())
+        .ok_or("invalid array length")?;
+    let mut items = Vec::with_capacity(total);
+    for _ in 0..total {
+        let len = take_i32(&mut raw)?;
+        let value = if len < 0 {
+            decode(elem, None)?
+        } else {
+            let len = len as usize;
+            if len > raw.len() {
+                return Err(Decoded::Failed("truncated array".into()));
+            }
+            let (bytes, rest) = raw.split_at(len);
+            raw = rest;
+            decode(elem, Some(bytes))?
+        };
+        items.push(value);
+    }
+    // Group the row-major elements from the innermost dimension out.
+    for len in dims.iter().skip(1).rev() {
+        items = items
+            .chunks(*len)
+            .map(|c| Value::Array(c.to_vec()))
+            .collect();
+    }
+    Ok(Value::Array(items))
 }
 
 #[cfg(test)]
@@ -348,6 +462,23 @@ mod tests {
     }
 
     #[test]
+    fn offset_timestamps_bind_as_the_instant() {
+        let at =
+            sql_core::chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05+02:00").unwrap();
+        let utc = Value::DateTimeUtc(at.to_utc());
+        let offset = Value::DateTimeOffset(at);
+        assert_eq!(
+            bind(offset.clone(), Type::TIMESTAMPTZ).unwrap(),
+            bind(utc.clone(), Type::TIMESTAMPTZ).unwrap()
+        );
+        assert_eq!(
+            bind(offset.clone(), Type::TIMESTAMP).unwrap(),
+            bind(utc, Type::TIMESTAMP).unwrap()
+        );
+        assert!(bind(offset, Type::DATE).is_err());
+    }
+
+    #[test]
     fn jsonb_is_written_with_a_version_byte() {
         assert_eq!(
             bind(Value::Text("{}".into()), Type::JSONB).unwrap(),
@@ -387,8 +518,130 @@ mod tests {
         );
         assert!(decode(&Type::JSONB, Some(b"\x02{}")).is_err());
         assert!(matches!(
-            decode(&Type::INT4_ARRAY, Some(b"")),
+            decode(&Type::INT4_RANGE, Some(b"")),
             Err(Decoded::Unsupported)
         ));
+        // A truncated array is an error, not a panic.
+        assert!(matches!(
+            decode(&Type::INT4_ARRAY, Some(b"")),
+            Err(Decoded::Failed(_))
+        ));
+    }
+
+    fn read<T: ToSql>(value: T, ty: Type) -> Value {
+        let mut out = BytesMut::new();
+        value.to_sql(&ty, &mut out).unwrap();
+        decode(&ty, Some(&out)).unwrap_or_else(|_| panic!("decode {ty}"))
+    }
+
+    #[test]
+    fn arrays_decode_with_nulls_and_nesting() {
+        let ints = |v: &[Option<i32>]| {
+            Value::Array(
+                v.iter()
+                    .map(|n| n.map_or(Value::Null, Value::I32))
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            read(vec![Some(1_i32), None, Some(3)], Type::INT4_ARRAY),
+            ints(&[Some(1), None, Some(3)])
+        );
+        assert_eq!(read(Vec::<i32>::new(), Type::INT4_ARRAY), ints(&[]));
+        assert_eq!(
+            read(vec!["a".to_string(), "b".into()], Type::TEXT_ARRAY),
+            Value::Array(vec![Value::Text("a".into()), Value::Text("b".into())])
+        );
+        assert_eq!(
+            read(vec![Uuid::nil()], Type::UUID_ARRAY),
+            Value::Array(vec![Value::Uuid(Uuid::nil())])
+        );
+        assert_eq!(decode(&Type::INT4_ARRAY, None).ok(), Some(Value::Null));
+        // The server sends an empty array as zero dimensions.
+        let mut empty = Vec::new();
+        for n in [0_i32, 0, 23] {
+            empty.extend(n.to_be_bytes());
+        }
+        assert_eq!(
+            decode(&Type::INT4_ARRAY, Some(&empty)).ok(),
+            Some(Value::Array(vec![]))
+        );
+        // bytea[] keeps bytes elements.
+        assert_eq!(
+            read(vec![vec![1_u8, 2]], Type::BYTEA_ARRAY),
+            Value::Array(vec![Value::Bytes(vec![1, 2])])
+        );
+
+        // 2 x 3 array: ndim 2, no nulls, int4, dims (2,1) (3,1), then six elements.
+        let mut raw = Vec::new();
+        for n in [2_i32, 0, 23, 2, 1, 3, 1] {
+            raw.extend(n.to_be_bytes());
+        }
+        for n in 1..=6_i32 {
+            raw.extend(4_i32.to_be_bytes());
+            raw.extend(n.to_be_bytes());
+        }
+        let row = |a: i32| Value::Array((a..a + 3).map(Value::I32).collect());
+        assert_eq!(
+            decode(&Type::INT4_ARRAY, Some(&raw)).ok(),
+            Some(Value::Array(vec![row(1), row(4)]))
+        );
+        // Truncated and absurd lengths fail.
+        assert!(decode(&Type::INT4_ARRAY, Some(&raw[..raw.len() - 1])).is_err());
+        let mut bad = raw.clone();
+        bad[12..16].copy_from_slice(&i32::MAX.to_be_bytes());
+        assert!(decode(&Type::INT4_ARRAY, Some(&bad)).is_err());
+        // An element type that is unsupported stays unsupported.
+        let ranges = Type::INT4_RANGE_ARRAY;
+        let mut one = Vec::new();
+        for n in [1_i32, 0, 0, 1, 1, 0] {
+            one.extend(n.to_be_bytes());
+        }
+        assert!(matches!(
+            decode(&ranges, Some(&one)),
+            Err(Decoded::Unsupported)
+        ));
+    }
+
+    #[test]
+    fn intervals_and_networks_bind_and_read() {
+        let i = Interval::new(-14, 3, -1_500_000);
+        let bound = bind(Value::Interval(i), Type::INTERVAL).unwrap();
+        assert_eq!(bound, i.to_be_bytes());
+        assert_eq!(
+            decode(&Type::INTERVAL, Some(&bound)).ok(),
+            Some(Value::Interval(i))
+        );
+        assert!(decode(&Type::INTERVAL, Some(&bound[1..])).is_err());
+        assert!(bind(Value::Interval(i), Type::INT8).is_err());
+        assert!(bind(Value::Interval(i), Type::TEXT).is_err());
+
+        for (text, ty) in [
+            ("10.1.2.3", Type::INET),
+            ("192.168.1.5/24", Type::INET),
+            ("2001:db8::1", Type::INET),
+            ("10.0.0.0/8", Type::CIDR),
+            ("2001:db8::/32", Type::CIDR),
+        ] {
+            let n: IpNetwork = text.parse().unwrap();
+            let bound = bind(Value::Inet(n), ty.clone()).unwrap();
+            assert_eq!(bound[2], u8::from(ty == Type::CIDR));
+            assert_eq!(decode(&ty, Some(&bound)).ok(), Some(Value::Inet(n)));
+            // Text parses into the same bytes.
+            assert_eq!(bind(Value::Text(text.into()), ty).unwrap(), bound);
+        }
+        assert!(bind(Value::Text("nope".into()), Type::INET).is_err());
+        assert!(bind(Value::Inet("::1".parse().unwrap()), Type::TEXT).is_err());
+        assert!(decode(&Type::INET, Some(&[2, 8, 0, 4, 1])).is_err());
+        // Arrays of both bind and read.
+        let arr = Value::Array(vec![
+            Value::Interval(i),
+            Value::TypedNull(sql_core::NullKind::Interval),
+        ]);
+        let bound = bind(arr.clone(), Type::INTERVAL_ARRAY).unwrap();
+        assert_eq!(
+            decode(&Type::INTERVAL_ARRAY, Some(&bound)).ok(),
+            Some(Value::Array(vec![Value::Interval(i), Value::Null]))
+        );
     }
 }

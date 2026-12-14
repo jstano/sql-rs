@@ -56,27 +56,30 @@ From the code review of 2026-12-13, which compared sql-rs with sqlx. Ticked item
 
 ## 6. Types
 
-- [ ] **Integers:** add `u64`, `u8`, `i8` and `usize`.
-- [ ] **Date-times:** add `DateTime<FixedOffset>` and support for the `time` crate.
-- [ ] **JSON:** add a `serde_json::Value` / `Json<T>` wrapper. Today JSON is read and bound as text.
-- [ ] **PostgreSQL types:** add intervals, `inet`/`cidr` and arrays.
-- [ ] **SQL Server `money`:** read it as `Decimal` instead of `f64`.
-- [ ] **SQL Server `xml`:** read it.
-- [ ] **Custom types:** add a derive for newtype and enum columns (text or integer), like sqlx's `#[derive(Type)]`.
-- [ ] **`FromRow` derive attributes:** add `rename_all`, `default`, `flatten` and `try_from`.
+- [x] **Integers:** add `u64`, `u8`, `i8` and `usize`. Done: all read with range checks; `i8`/`u64`/`usize` (and `u16`) bind (`u64` as `I64`, or a lossless `Decimal` above `i64::MAX`); no `From<u8>` (it would break `Vec<u8>` → bytes), bind `i16::from(x)`.
+- [x] **Date-times:** add `DateTime<FixedOffset>` and support for the `time` crate. Done: `Value::DateTimeOffset` (SQL Server `datetimeoffset`, SQLite RFC 3339, PostgreSQL `timestamptz` as the instant); feature `time` converts `Date`/`Time`/`PrimitiveDateTime`/`OffsetDateTime` to the chrono variants.
+- [x] **JSON:** add a `serde_json::Value` / `Json<T>` wrapper. Today JSON is read and bound as text. Done: feature `json`; JSON stays `Value::Text` (no new variant, backends unchanged), `serde_json::Value` converts both ways, `Json<T>` reads and binds via the fallible `Json::to_value()`.
+- [x] **PostgreSQL types:** add intervals, `inet`/`cidr` and arrays. Done: array columns read as `Value::Array` (read them into `Array<T>`; multi-dimensional nests), `Interval` / `IpNetwork` types plus `Value::Interval` / `Value::Inet` use the binary wire formats on PostgreSQL, `IpAddr` converts, SQLite and SQL Server keep `inet` as text and reject intervals.
+- [x] **SQL Server `money`:** read it as `Decimal` instead of `f64`. Done: read as `Decimal` (scale 4) via the column type; exact below ~225 billion units, nearest-`f64` above because tiberius decodes through `f64`.
+- [x] **SQL Server `xml`:** read it. Done: read as `Value::Text`.
+- [x] **Custom types:** add a derive for newtype and enum columns (text or integer), like sqlx's `#[derive(Type)]`. Done: `#[derive(SqlType)]` for one-field tuple structs and unit-variant enums (text with `rename` / `rename_all`, or integer via `repr`), including a typed NULL for `Option<T>` and a PostgreSQL native enum test.
+- [x] **`FromRow` derive attributes:** add `rename_all`, `default`, `flatten` and `try_from`. Done: `default` covers a missing column only; `flatten` reads the nested `FromRow` from the same row through a `ColumnPlan` sub-plan; `try_from` maps failures to a conversion error naming the column; `IntoParams` honours `rename_all` and `flatten`.
 
 ## 7. SQL Server connections
 
-- [ ] **Azure SQL:** follow the routing redirect (`tiberius::error::Error::Routing`).
-- [ ] **Named instances:** support them through SQL Browser.
-- [ ] **Authentication:** support Windows and Azure AD.
-- [ ] **Managers:** add a `SqlServerManager` that takes a `tiberius::Config`, not only an ADO string.
+- [x] **Azure SQL:** follow the routing redirect (`tiberius::error::Error::Routing`). Done: `connect_with` (so the manager too) reconnects to the host/port of a `Routing` error, at most twice; the loop is unit-tested with a fake connector.
+- [x] **Named instances:** support them through SQL Browser. Done: tiberius `sql-browser-tokio` is always on and `connect_named` is used for the first attempt (UDP 1434); not testable against the Linux image.
+- [ ] **Authentication:** support Windows and Azure AD. Done for Azure AD (`with_aad_token_provider`, `connect_with_aad_token`), Windows on Windows (`winauth`) and Kerberos on Unix (`integrated-auth-gssapi`, checked to compile on macOS). Left open: NTLM on Unix (`sspi-rs`), whose `crypto-common` pin cannot resolve alongside tokio-postgres 0.7.19 in this workspace.
+- [x] **Managers:** add a `SqlServerManager` that takes a `tiberius::Config`, not only an ADO string. Done: `SqlServerManager::from_config` (the config is cloned per connection); `AnyManager::from(manager)` covers the URL case.
 
 ## 8. Project hygiene
 
-- [ ] **CI:** restore a CI workflow that runs fmt, clippy (`-D warnings`) and tests, plus the Docker PostgreSQL tests.
-- [ ] **MSRV:** declare `rust-version`. Edition 2024 and let-chains need Rust 1.88 or later.
-- [ ] **SQL Server tests:** find a way to run them regularly, such as an amd64 CI runner.
+- [x] **CI:** restore a CI workflow that runs fmt, clippy (`-D warnings`) and tests, plus the Docker PostgreSQL tests.
+  Done: `.github/workflows/ci.yml` runs fmt, clippy (also `--all-features`), tests, docs (`-D warnings`), a feature matrix and the Docker PostgreSQL tests.
+- [x] **MSRV:** declare `rust-version`. Edition 2024 and let-chains need Rust 1.88 or later.
+  Done: `rust-version = "1.89"` (rusqlite 0.44 needs 1.89; 1.88 fails to resolve), inherited by every crate, checked in CI and documented in the README.
+- [x] **SQL Server tests:** find a way to run them regularly, such as an amd64 CI runner.
+  Done: the `sqlserver` CI job runs the `#[ignore]`d tests on ubuntu-latest (amd64) on push, pull request, weekly and on demand.
 
 ## Background: compared with sqlx
 
@@ -88,7 +91,7 @@ From the code review of 2026-12-13, which compared sql-rs with sqlx. Ticked item
 | MySQL | ✗ | ✓ |
 | Migrations | ✓ (versioned, integer versions) | ✓ |
 | Pick the database at runtime (`Any`) | ✓ | ✓ |
-| Custom type derives | ✗ | ✓ |
+| Custom type derives | ✓ (`SqlType`) | ✓ |
 | Structured database errors | ✗ | ✓ |
 | Statement cache | ✗ | ✓ |
 | PostgreSQL LISTEN/NOTIFY and COPY | through the raw client only | ✓ |

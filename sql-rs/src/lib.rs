@@ -6,7 +6,7 @@ mod any;
 
 pub use any::{AnyConnection, AnyManager, AnyPool};
 pub use sql_core::*;
-pub use sql_macros::{FromRow, IntoParams};
+pub use sql_macros::{FromRow, IntoParams, SqlType};
 
 #[cfg(feature = "postgres")]
 pub use sql_postgres as postgres;

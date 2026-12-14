@@ -6,8 +6,15 @@ homepage.workspace = true
 repository.workspace = true
 license.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 version.workspace = true
 keywords.workspace = true
+
+[features]
+# `time` crate types (`Date`, `Time`, `PrimitiveDateTime`, `OffsetDateTime`) as values.
+time = ["dep:time"]
+# `serde_json::Value` and `Json<T>` as values.
+json = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
 async-stream.workspace = true
@@ -15,10 +22,15 @@ chrono.workspace = true
 bb8.workspace = true
 futures-util.workspace = true
 rust_decimal.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
+time = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "time", "sync"] }
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+time = { workspace = true, features = ["macros"] }
+serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }

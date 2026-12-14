@@ -20,6 +20,10 @@ release may break the API; breaking changes are listed under **Breaking**.
 - **`Value::Array(Vec<Value>)` and `NullKind::Array`.** `Value` has another new variant, so
   a `match` on it needs an arm for `Value::Array(_)` (or a wildcard). It is built with the
   new `sql_rs::Array<T>(pub Vec<T>)` wrapper and binds as one parameter (see Added).
+- **`Value::Interval`, `Value::Inet`, `NullKind::Interval` and `NullKind::Inet`.** More new
+  variants: a `match` on `Value` needs arms for them (or a wildcard). They carry the new
+  `sql_rs::Interval` and `sql_rs::IpNetwork` types (see Added). A PostgreSQL `interval`,
+  `inet`, `cidr` or array column used to fail with `Error::UnsupportedType` and now reads.
 - **`Error::TooManyParameters { count, limit }`.** A statement with more placeholders
   than `Dialect::max_parameters()` now fails before it is sent (`Error` is
   `#[non_exhaustive]`, so this only matters to a `match` that is exhaustive by wildcard
@@ -53,7 +57,41 @@ release may break the API; breaking changes are listed under **Breaking**.
   through the pool's `init_sql`, instead of always READ COMMITTED. This uses
   `SESSION_CONTEXT`, so it needs SQL Server 2016 or later.
 
+- **`Value::DateTimeOffset(DateTime<FixedOffset>)` and `NullKind::DateTimeOffset`.** A
+  `match` on `Value` needs an arm for it (or a wildcard). SQL Server `datetimeoffset`
+  columns are now read as `DateTimeOffset` (they keep their offset) instead of
+  `DateTimeUtc`; `DateTime<Utc>` still reads them (converted to UTC), so only code that
+  matches on the `Value` is affected.
+
 ### Added
+
+- **SQL Server connections.** Azure SQL routing redirects are followed (at most twice).
+  Named instances (`Server=host\\INSTANCE`, `Config::instance_name`) are resolved through
+  SQL Browser (UDP 1434). `SqlServerManager::from_config(Config)` builds a pool from a
+  tiberius `Config`. Azure AD: `SqlServerManager::with_aad_token_provider` fetches a
+  fresh token for every new connection, and `SqlServerConnection::connect_with_aad_token`
+  takes a static one. New opt-in features `winauth` and `integrated-auth-gssapi` on
+  `sql-sqlserver` (`sqlserver-winauth`, `sqlserver-gssapi` on `sql-rs`) enable Windows
+  and Kerberos authentication.
+
+- SQL Server `xml` columns are read as `Value::Text` (they used to fail with
+  `UnsupportedType`).
+- Integers: `u64` and `usize` (`I64` when they fit, else a lossless `Decimal`; there is no
+  unsigned 64-bit column type), `i8` and `u16` bind; `i8`, `u8`, `u16`, `u64` and `usize`
+  read with range checks (negative or too large is an error). There is still no
+  `From<u8> for Value` (it would turn `Vec<u8>` into a list): bind a byte as
+  `i16::from(x)`. `None::<T>` is a typed NULL for all of them.
+- `DateTime<FixedOffset>`: binds to PostgreSQL `timestamptz` (the instant), SQL Server
+  `datetimeoffset` and SQLite RFC 3339 text, and reads from `DateTimeOffset`,
+  `DateTimeUtc` (offset zero) or text.
+- Feature `time` (sql-core and sql-rs): `time::Date`, `Time`, `PrimitiveDateTime` and
+  `OffsetDateTime` bind and read through the chrono variants, exactly (nanoseconds
+  included) and with an error when out of range.
+- Feature `json` (sql-core and sql-rs): `serde_json::Value` binds and reads, and `Json<T>`
+  reads any `DeserializeOwned` type and binds with `Json::to_value()` (or
+  `Value::try_from(Json(x))`), which returns the serialisation error. JSON is still
+  `Value::Text` under the hood, so `json`/`jsonb` columns keep reading as text and as
+  `String`.
 
 - `Executor::bulk_insert(table)`: inserts many rows with multi-row `values` statements,
   chunked to each database's parameter limit (and SQL Server's 1,000-row limit), in one
@@ -73,8 +111,18 @@ release may break the API; breaking changes are listed under **Breaking**.
 - `Array<T>`: binds a collection as ONE parameter on PostgreSQL, so `= any(:ids)` works
   with any number of elements (an empty array is valid). Elements are converted to the
   array type the server inferred (`int[]`, `bigint[]`, `text[]`, `uuid[]`, ...), and NULL
-  elements are allowed. SQL Server and SQLite return `Error::UnsupportedType`. Reading
-  array columns is not supported yet.
+  elements are allowed. SQL Server and SQLite return `Error::UnsupportedType`.
+- PostgreSQL array columns read as `Value::Array`, so `Array<T>` is also the type to read
+  them into (`Array<i32>`, `Array<Option<String>>`, `Option<Array<Uuid>>`, a `FromRow`
+  field). A multi-dimensional array reads as `Array<Array<T>>`. `Array<T>` derefs to
+  `Vec<T>` and converts to and from it. It is not `Vec<T>` because `Vec<u8>` reads `bytea`.
+- `Interval { months, days, microseconds }` for PostgreSQL's `interval` (binary wire
+  format, bound and read). `TryFrom<Interval> for chrono::Duration` works when `months`
+  is 0 (a day counts as 24 hours); `TryFrom<chrono::Duration> for Interval` fills
+  `microseconds`. SQL Server and SQLite return `Error::UnsupportedType` on binding.
+- `IpNetwork` (an `IpAddr` plus prefix length) for `inet` and `cidr`; `std::net::IpAddr`
+  binds as an `inet` and reads back from one without a netmask. Text still binds to
+  `inet` / `cidr`. SQL Server and SQLite store both as text and parse it back.
 - `Dialect::max_parameters()` (PostgreSQL 65,535, SQL Server 2,098, SQLite 32,766) and
   `Error::TooManyParameters`, whose message points to arrays, temp tables and
   table-valued parameters.

@@ -3,7 +3,7 @@ use rust_decimal::prelude::ToPrimitive;
 use sql_core::{Decimal, Error, Result, Value};
 
 /// SQLite has no date, time, UUID or decimal types. Dates, times and UUIDs are stored
-/// as text in the form SQLite's own date functions use (UTC for zoned timestamps).
+/// as text in the form SQLite's own date functions use (UTC for `DateTimeUtc`; a `DateTimeOffset` keeps its offset as RFC 3339).
 pub fn bind(value: Value) -> Result<SqliteValue> {
     Ok(match value {
         Value::Null | Value::TypedNull(_) => SqliteValue::Null,
@@ -20,7 +20,17 @@ pub fn bind(value: Value) -> Result<SqliteValue> {
         Value::Time(v) => SqliteValue::Text(v.format("%T%.f").to_string()),
         Value::DateTime(v) => SqliteValue::Text(v.format("%F %T%.f").to_string()),
         Value::DateTimeUtc(v) => SqliteValue::Text(v.naive_utc().format("%F %T%.f").to_string()),
+        // RFC 3339 with the offset, so it reads back with the offset it was written with.
+        Value::DateTimeOffset(v) => {
+            SqliteValue::Text(v.to_rfc3339_opts(sql_core::chrono::SecondsFormat::AutoSi, false))
+        }
         Value::Uuid(v) => SqliteValue::Text(v.to_string()),
+        Value::Inet(v) => SqliteValue::Text(v.to_string()),
+        Value::Interval(_) => {
+            return Err(Error::UnsupportedType(
+                "interval parameters are only supported on PostgreSQL".into(),
+            ));
+        }
         Value::Array(_) => {
             return Err(Error::UnsupportedType(
                 "array parameters are only supported on PostgreSQL; use a list in `in (:name)`"
@@ -63,6 +73,16 @@ pub fn read(value: ValueRef<'_>) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offset_timestamps_keep_their_offset() {
+        let at =
+            sql_core::chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05.5+02:00").unwrap();
+        assert_eq!(
+            bind(Value::DateTimeOffset(at)).unwrap(),
+            SqliteValue::Text("2026-01-02T03:04:05.500+02:00".into())
+        );
+    }
 
     #[test]
     fn decimals_bind_as_numbers_only_when_exact() {

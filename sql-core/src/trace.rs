@@ -144,19 +144,6 @@ impl Drop for Tracker {
     }
 }
 
-/// Runs `fut`, a statement that returns a row count, under a [`Tracker`].
-pub(crate) async fn traced_count(
-    kind: &'static str,
-    sql: &str,
-    params: usize,
-    fut: impl Future<Output = Result<u64>>,
-) -> Result<u64> {
-    let mut tracker = Tracker::start(kind, sql, params);
-    let result = fut.await;
-    tracker.record_count(&result);
-    result
-}
-
 /// Runs `fut`, a parameterless statement without a row count, under a [`Tracker`].
 ///
 /// Callers pass the backend future boxed: in debug builds every wrapper layer keeps its

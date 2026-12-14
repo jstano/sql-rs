@@ -6,8 +6,18 @@ homepage.workspace = true
 repository.workspace = true
 license.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 version.workspace = true
 keywords.workspace = true
+
+[features]
+default = []
+# Windows authentication (SSPI) on Windows: `AuthMethod::Integrated` and
+# `AuthMethod::windows`; also `Integrated Security=true` in an ADO string.
+winauth = ["tiberius/winauth"]
+# `AuthMethod::Integrated` (Kerberos) on Unix. Needs the system GSSAPI library
+# (MIT Kerberos or Heimdal) and its headers at build time.
+integrated-auth-gssapi = ["tiberius/integrated-auth-gssapi"]
 
 [dependencies]
 sql-core.workspace = true
@@ -15,7 +25,10 @@ async-stream.workspace = true
 chrono.workspace = true
 futures-util = { workspace = true, features = ["io"] }
 rust_decimal.workspace = true
-tiberius = { version = "0.13", default-features = false, features = ["tds73", "chrono", "rust_decimal", "rustls"] }
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "chrono", "rust_decimal", "rustls", "sql-browser-tokio"] }
 tokio = { workspace = true, features = ["net"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

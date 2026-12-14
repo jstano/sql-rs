@@ -1,7 +1,8 @@
-use crate::{Error, Result};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use crate::{Error, Interval, IpNetwork, Result};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use std::net::IpAddr;
 use uuid::Uuid;
 
 /// A database-agnostic value, used both for bound parameters and for result columns.
@@ -21,12 +22,22 @@ pub enum Value {
     Time(NaiveTime),
     DateTime(NaiveDateTime),
     DateTimeUtc(DateTime<Utc>),
+    /// A timestamp with the UTC offset it was written with (SQL Server `datetimeoffset`;
+    /// SQLite stores it as RFC 3339 text). PostgreSQL has no such type: it binds as
+    /// `timestamptz` (the instant) and reads back as [`Value::DateTimeUtc`].
+    DateTimeOffset(DateTime<FixedOffset>),
     Uuid(Uuid),
+    /// A PostgreSQL `interval`. Other databases do not support it.
+    Interval(Interval),
+    /// An `inet` or `cidr` value: an IP address with a prefix length. PostgreSQL binds
+    /// and reads it natively; SQL Server and SQLite store it as text.
+    Inet(IpNetwork),
     /// A collection; expands to `$1, $2, $3` in an `in (:name)` clause.
     List(Vec<Value>),
     /// A collection bound as ONE parameter (PostgreSQL arrays: `= any(:ids)`), unlike
     /// [`Value::List`], which expands to one placeholder per element. Build it with
-    /// [`Array`]. SQL Server and SQLite do not support it.
+    /// [`Array`]. SQL Server and SQLite do not support it. PostgreSQL array columns
+    /// read back as this (elements may be NULL; a multi-dimensional array is nested).
     Array(Vec<Value>),
     /// A NULL that remembers its SQL type. `None::<T>` binds as this, because SQL Server
     /// will not convert an untyped (nvarchar) NULL to `varbinary` and other types.
@@ -51,7 +62,10 @@ pub enum NullKind {
     Time,
     DateTime,
     DateTimeUtc,
+    DateTimeOffset,
     Uuid,
+    Interval,
+    Inet,
     Array,
 }
 
@@ -90,7 +104,10 @@ impl Value {
             Value::Time(_) => "Time".into(),
             Value::DateTime(_) => "DateTime".into(),
             Value::DateTimeUtc(_) => "DateTimeUtc".into(),
+            Value::DateTimeOffset(_) => "DateTimeOffset".into(),
             Value::Uuid(_) => "Uuid".into(),
+            Value::Interval(_) => "Interval".into(),
+            Value::Inet(_) => "Inet".into(),
             Value::List(l) => format!("List({} items)", l.len()),
             Value::Array(a) => format!("Array({} items)", a.len()),
             Value::TypedNull(k) => format!("Null({k:?})"),
@@ -111,12 +128,52 @@ impl_from! {
     Decimal => Decimal, String => Text, &str => Text, &String => Text,
     Vec<u8> => Bytes, &[u8] => Bytes,
     NaiveDate => Date, NaiveTime => Time, NaiveDateTime => DateTime,
-    DateTime<Utc> => DateTimeUtc, Uuid => Uuid,
+    DateTime<Utc> => DateTimeUtc, DateTime<FixedOffset> => DateTimeOffset, Uuid => Uuid,
+    Interval => Interval, IpNetwork => Inet,
+}
+
+/// There is deliberately no `From<u8> for Value`: it would make
+/// `impl<T: Into<Value>> From<Vec<T>>` turn a `Vec<u8>` into a list of numbers instead of
+/// a byte string. Bind a single byte as `i16::from(x)`.
+impl From<i8> for Value {
+    fn from(v: i8) -> Self {
+        Value::I16(v.into())
+    }
+}
+
+impl From<u16> for Value {
+    fn from(v: u16) -> Self {
+        Value::I32(v.into())
+    }
+}
+
+/// An address binds as an `inet` with the full-length prefix.
+impl From<IpAddr> for Value {
+    fn from(v: IpAddr) -> Self {
+        Value::Inet(v.into())
+    }
 }
 
 impl From<u32> for Value {
     fn from(v: u32) -> Self {
         Value::I64(v.into())
+    }
+}
+
+/// No database has an unsigned 64-bit integer, so this is [`Value::I64`] when it fits
+/// (the same value as `i64`, so it binds to `bigint`, `int` and so on) and a lossless
+/// [`Value::Decimal`] above `i64::MAX` (it binds to `numeric` columns; a `bigint` column
+/// rejects it, correctly, because it cannot hold the number).
+impl From<u64> for Value {
+    fn from(v: u64) -> Self {
+        i64::try_from(v).map_or_else(|_| Value::Decimal(v.into()), Value::I64)
+    }
+}
+
+/// As [`u64`].
+impl From<usize> for Value {
+    fn from(v: usize) -> Self {
+        Value::from(v as u64)
     }
 }
 
@@ -129,11 +186,15 @@ macro_rules! impl_value_type {
 }
 
 impl_value_type! {
-    bool => Bool, i16 => I16, i32 => I32, i64 => I64, u32 => I64, f32 => F32, f64 => F64,
+    bool => Bool, i8 => I16, i16 => I16, u16 => I32, i32 => I32, i64 => I64, u32 => I64,
+    // u64 is a bigint, or a decimal above i64::MAX; the NULL takes the common case.
+    u64 => I64, usize => I64, f32 => F32, f64 => F64,
     Decimal => Decimal, String => Text, &str => Text, &String => Text,
     Vec<u8> => Bytes, &[u8] => Bytes,
     NaiveDate => Date, NaiveTime => Time, NaiveDateTime => DateTime,
-    DateTime<Utc> => DateTimeUtc, Uuid => Uuid,
+    DateTime<Utc> => DateTimeUtc, DateTime<FixedOffset> => DateTimeOffset, Uuid => Uuid,
+    Interval => Interval, IpNetwork => Inet,
+    IpAddr => Inet,
 }
 
 /// A list has no single SQL type; `None` is the untyped NULL.
@@ -163,6 +224,70 @@ impl<T: Into<Value>> From<Array<T>> for Value {
 
 impl<T: Into<Value>> ValueType for Array<T> {
     const NULL: Value = Value::TypedNull(NullKind::Array);
+}
+
+impl<T> Array<T> {
+    pub fn into_inner(self) -> Vec<T> {
+        self.0
+    }
+}
+
+impl<T> From<Vec<T>> for Array<T> {
+    fn from(v: Vec<T>) -> Self {
+        Array(v)
+    }
+}
+
+impl<T> From<Array<T>> for Vec<T> {
+    fn from(v: Array<T>) -> Self {
+        v.0
+    }
+}
+
+impl<T> std::ops::Deref for Array<T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Vec<T> {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for Array<T> {
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        &mut self.0
+    }
+}
+
+impl<T> IntoIterator for Array<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+/// Reads a [`Value::Array`] (a PostgreSQL array column) or a [`Value::List`]. NULL
+/// elements need `Array<Option<T>>`; a NULL column needs `Option<Array<T>>`. A
+/// multi-dimensional array reads as `Array<Array<T>>`.
+///
+/// This is `Array` and not `Vec<T>` because `Vec<u8>` already reads a `bytea`.
+impl<T> TryFrom<Value> for Array<T>
+where
+    T: TryFrom<Value, Error = Error>,
+{
+    type Error = Error;
+
+    fn try_from(value: Value) -> Result<Self> {
+        match value {
+            Value::Array(items) | Value::List(items) => items
+                .into_iter()
+                .map(T::try_from)
+                .collect::<Result<Vec<_>>>()
+                .map(Array),
+            other => Err(Error::conversion(&other, "Array")),
+        }
+    }
 }
 
 impl<T: ValueType> ValueType for Option<T> {
@@ -221,7 +346,34 @@ macro_rules! impl_try_from_int {
         }
     )*};
 }
-impl_try_from_int!(i16, i32, i64, u32);
+impl_try_from_int!(i8, u8, i16, u16, i32, i64, u32);
+
+/// Reads every integer variant, and a whole-number decimal or its text, which is where an
+/// unsigned value above `i64::MAX` comes back from.
+impl TryFrom<Value> for u64 {
+    type Error = Error;
+
+    fn try_from(value: Value) -> Result<Self> {
+        match &value {
+            Value::Decimal(d) if d.fract().is_zero() => d.to_u64(),
+            // SQLite keeps a number above i64::MAX as text (see the backend's decimals).
+            Value::Text(s) => s.trim().parse().ok(),
+            other => to_i64(other).and_then(|v| u64::try_from(v).ok()),
+        }
+        .ok_or_else(|| Error::conversion(&value, "u64"))
+    }
+}
+
+impl TryFrom<Value> for usize {
+    type Error = Error;
+
+    fn try_from(value: Value) -> Result<Self> {
+        u64::try_from(value.clone())
+            .ok()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| Error::conversion(&value, "usize"))
+    }
+}
 
 /// Accepts native booleans, `0`/`1`, and the text forms `Y`/`N`, `Yes`/`No`,
 /// `T`/`F`, `true`/`false` (case-insensitive), so every [`crate::BooleanMode`]
@@ -300,7 +452,45 @@ macro_rules! impl_try_from_exact {
         }
     )*};
 }
-impl_try_from_exact!(String => Text, Vec<u8> => Bytes);
+impl_try_from_exact!(
+    String => Text, Vec<u8> => Bytes, Interval => Interval
+);
+
+impl TryFrom<Value> for chrono::Duration {
+    type Error = Error;
+
+    fn try_from(value: Value) -> Result<Self> {
+        match value {
+            Value::Interval(i) => i.try_into(),
+            other => Err(Error::conversion(&other, "Duration")),
+        }
+    }
+}
+
+/// Reads an `inet` / `cidr` value, or parses text (how SQLite and SQL Server store it).
+impl TryFrom<Value> for IpNetwork {
+    type Error = Error;
+
+    fn try_from(value: Value) -> Result<Self> {
+        match &value {
+            Value::Inet(n) => Some(*n),
+            Value::Text(s) => s.parse().ok(),
+            _ => None,
+        }
+        .ok_or_else(|| Error::conversion(&value, "IpNetwork"))
+    }
+}
+
+/// Reads an `inet` value without a netmask (or one of full length).
+impl TryFrom<Value> for IpAddr {
+    type Error = Error;
+
+    fn try_from(value: Value) -> Result<Self> {
+        IpNetwork::try_from(value.clone())
+            .and_then(IpAddr::try_from)
+            .map_err(|_| Error::conversion(&value, "IpAddr"))
+    }
+}
 
 /// Reads the native variant, or parses text (how SQLite stores these types).
 macro_rules! impl_try_from_or_parse {
@@ -331,14 +521,45 @@ impl_try_from_or_parse! {
     NaiveDate => Date, |s| s.parse().ok();
     NaiveTime => Time, |s| s.parse().ok();
     NaiveDateTime => DateTime, parse_date_time;
-    // Text without an offset is UTC, as in SQLite's date functions.
-    DateTime<Utc> => DateTimeUtc, |s| {
-        DateTime::parse_from_rfc3339(s)
-            .map(|t| t.to_utc())
-            .ok()
-            .or_else(|| parse_date_time(s).map(|t| t.and_utc()))
-    };
     Uuid => Uuid, |s| s.parse().ok();
+}
+
+/// Text without an offset is UTC, as in SQLite's date functions.
+fn parse_offset_date_time(s: &str) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .or_else(|| parse_date_time(s).map(|t| t.and_utc().fixed_offset()))
+}
+
+/// Reads a timestamp in UTC. A `datetimeoffset` is converted to UTC.
+impl TryFrom<Value> for DateTime<Utc> {
+    type Error = Error;
+
+    fn try_from(value: Value) -> Result<Self> {
+        match &value {
+            Value::DateTimeUtc(v) => Some(*v),
+            Value::DateTimeOffset(v) => Some(v.to_utc()),
+            Value::Text(s) => parse_offset_date_time(s).map(|t| t.to_utc()),
+            _ => None,
+        }
+        .ok_or_else(|| Error::conversion(&value, "DateTime<Utc>"))
+    }
+}
+
+/// Reads a timestamp with its offset. A value that has none (PostgreSQL `timestamptz`
+/// reads as UTC) gets offset zero.
+impl TryFrom<Value> for DateTime<FixedOffset> {
+    type Error = Error;
+
+    fn try_from(value: Value) -> Result<Self> {
+        match &value {
+            Value::DateTimeOffset(v) => Some(*v),
+            Value::DateTimeUtc(v) => Some(v.fixed_offset()),
+            Value::Text(s) => parse_offset_date_time(s),
+            _ => None,
+        }
+        .ok_or_else(|| Error::conversion(&value, "DateTime<FixedOffset>"))
+    }
 }
 
 #[cfg(test)]
@@ -450,6 +671,66 @@ mod tests {
         t(None::<NaiveDateTime>.into(), K::DateTime);
         t(None::<DateTime<Utc>>.into(), K::DateTimeUtc);
         t(None::<Uuid>.into(), K::Uuid);
+        t(None::<DateTime<FixedOffset>>.into(), K::DateTimeOffset);
+        t(None::<i8>.into(), K::I16);
+        t(None::<u16>.into(), K::I32);
+        t(None::<u64>.into(), K::I64);
+        t(None::<usize>.into(), K::I64);
+    }
+
+    #[test]
+    fn small_and_unsigned_integers_convert() {
+        assert_eq!(Value::from(-5_i8), Value::I16(-5));
+        assert_eq!(Value::from(65_535_u16), Value::I32(65_535));
+        assert_eq!(Value::from(7_u64), Value::I64(7));
+        assert_eq!(Value::from(7_usize), Value::I64(7));
+        assert_eq!(Value::from(i64::MAX as u64), Value::I64(i64::MAX));
+        let big = u64::MAX;
+        assert_eq!(Value::from(big), Value::Decimal(Decimal::from(big)));
+        // A byte is bound as an i16; Vec<u8> stays a byte string.
+        assert_eq!(Value::from(i16::from(200_u8)), Value::I16(200));
+
+        assert_eq!(i8::try_from(Value::I16(-128)).unwrap(), -128);
+        assert!(i8::try_from(Value::I16(128)).is_err());
+        assert_eq!(u8::try_from(Value::I16(255)).unwrap(), 255);
+        assert!(u8::try_from(Value::I16(256)).is_err());
+        assert!(u8::try_from(Value::I32(-1)).is_err());
+        assert_eq!(u16::try_from(Value::I32(65_535)).unwrap(), 65_535);
+        assert!(u16::try_from(Value::I64(65_536)).is_err());
+        assert_eq!(u64::try_from(Value::I64(5)).unwrap(), 5);
+        assert!(u64::try_from(Value::I64(-1)).is_err());
+        assert!(u64::try_from(Value::Decimal(Decimal::new(-1, 0))).is_err());
+        assert!(u64::try_from(Value::Decimal(Decimal::new(15, 1))).is_err());
+        assert!(u64::try_from(Value::Decimal(Decimal::from(u64::MAX) + Decimal::ONE)).is_err());
+        assert_eq!(u64::try_from(Value::from(big)).unwrap(), big);
+        assert_eq!(usize::try_from(Value::I32(9)).unwrap(), 9);
+        assert!(usize::try_from(Value::I32(-9)).is_err());
+        assert_eq!(u64::try_from(Value::Text(big.to_string())).unwrap(), big);
+        assert!(u64::try_from(Value::Text("-5".into())).is_err());
+    }
+
+    #[test]
+    fn offset_date_times() {
+        let at = DateTime::parse_from_rfc3339("2026-01-02T03:04:05.5+02:00").unwrap();
+        let v = Value::from(at);
+        assert_eq!(v, Value::DateTimeOffset(at));
+        assert_eq!(v.kind(), "DateTimeOffset");
+        assert_eq!(DateTime::<FixedOffset>::try_from(v.clone()).unwrap(), at);
+        // The offset is kept when reading the same instant as UTC-less text, too.
+        let text = Value::Text("2026-01-02T03:04:05.5+02:00".into());
+        let parsed = DateTime::<FixedOffset>::try_from(text.clone()).unwrap();
+        assert_eq!(parsed.offset().local_minus_utc(), 7200);
+        assert_eq!(parsed, at);
+        assert_eq!(DateTime::<Utc>::try_from(text).unwrap(), at.to_utc());
+        assert_eq!(DateTime::<Utc>::try_from(v).unwrap(), at.to_utc());
+        // A UTC value reads as offset zero; text without an offset is UTC.
+        let utc = at.to_utc();
+        let zero = DateTime::<FixedOffset>::try_from(Value::DateTimeUtc(utc)).unwrap();
+        assert_eq!((zero, zero.offset().local_minus_utc()), (at, 0));
+        let naive = DateTime::<FixedOffset>::try_from(Value::Text("2026-01-02 01:04:05.5".into()));
+        assert_eq!(naive.unwrap(), at);
+        assert!(DateTime::<FixedOffset>::try_from(Value::Text("soon".into())).is_err());
+        assert!(DateTime::<FixedOffset>::try_from(Value::I32(1)).is_err());
     }
 
     #[test]
@@ -491,5 +772,82 @@ mod tests {
         impl ValueType for Id {}
         assert_eq!(Value::from(None::<Id>), Value::Null);
         assert_eq!(Value::from(Some(Id(2))), Value::I32(2));
+    }
+
+    #[test]
+    fn arrays_read_into_array_of_t() {
+        let ints = Value::Array(vec![Value::I32(1), Value::I32(2)]);
+        assert_eq!(Array::<i64>::try_from(ints.clone()).unwrap().0, [1, 2]);
+        // A list reads the same way, and Array derefs to a Vec.
+        let a = Array::<i32>::try_from(Value::List(vec![Value::I16(3)])).unwrap();
+        assert_eq!((a.len(), a[0]), (1, 3));
+        assert_eq!(Vec::from(a), [3]);
+        // NULL elements, empty arrays, NULL columns, nesting.
+        let nulls = Value::Array(vec![Value::I32(1), Value::Null]);
+        assert!(Array::<i32>::try_from(nulls.clone()).is_err());
+        assert_eq!(
+            Array::<Option<i32>>::try_from(nulls).unwrap().0,
+            [Some(1), None]
+        );
+        assert!(
+            Array::<i32>::try_from(Value::Array(vec![]))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(Array::<i32>::try_from(Value::Null).is_err());
+        assert_eq!(Option::<Array<i32>>::try_from(Value::Null).unwrap(), None);
+        let nested = Value::Array(vec![ints.clone(), ints]);
+        assert_eq!(
+            Array::<Array<i32>>::try_from(nested).unwrap().0,
+            [Array(vec![1, 2]), Array(vec![1, 2])]
+        );
+        // Bytes stay bytes.
+        assert_eq!(Vec::<u8>::try_from(Value::Bytes(vec![1])).unwrap(), [1]);
+        assert!(Array::<u32>::try_from(Value::Bytes(vec![1])).is_err());
+    }
+
+    #[test]
+    fn intervals_and_networks_convert() {
+        let i = Interval::new(1, 2, 3);
+        assert_eq!(Value::from(i), Value::Interval(i));
+        assert_eq!(Interval::try_from(Value::Interval(i)).unwrap(), i);
+        assert!(Interval::try_from(Value::Text("1 day".into())).is_err());
+        assert_eq!(
+            chrono::Duration::try_from(Value::Interval(Interval::new(0, 1, 0))).unwrap(),
+            chrono::Duration::hours(24)
+        );
+        assert_eq!(
+            Value::from(None::<Interval>),
+            Value::TypedNull(NullKind::Interval)
+        );
+
+        let ip: IpAddr = "10.1.2.3".parse().unwrap();
+        let v = Value::from(ip);
+        assert_eq!(v, Value::Inet(IpNetwork::from(ip)));
+        assert_eq!(IpAddr::try_from(v).unwrap(), ip);
+        assert_eq!(
+            IpAddr::try_from(Value::Text("::1".into()))
+                .unwrap()
+                .to_string(),
+            "::1"
+        );
+        let net = Value::Inet("10.0.0.0/8".parse().unwrap());
+        assert!(IpAddr::try_from(net.clone()).is_err());
+        assert_eq!(IpNetwork::try_from(net).unwrap().prefix(), 8);
+        assert_eq!(
+            IpNetwork::try_from(Value::Text("10.0.0.0/8".into()))
+                .unwrap()
+                .prefix(),
+            8
+        );
+        assert_eq!(
+            Value::from(None::<IpAddr>),
+            Value::TypedNull(NullKind::Inet)
+        );
+        assert_eq!(
+            Value::from(None::<IpNetwork>),
+            Value::TypedNull(NullKind::Inet)
+        );
+        assert!(IpNetwork::try_from(Value::Text("x".into())).is_err());
     }
 }

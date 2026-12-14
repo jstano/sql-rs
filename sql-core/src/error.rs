@@ -146,11 +146,23 @@ impl Error {
         self.has_kind(DatabaseErrorKind::Deadlock)
     }
 
-    pub(crate) fn conversion(from: &crate::Value, to: &'static str) -> Self {
+    /// A conversion error for a value of the kind of `from`. For the derives.
+    #[doc(hidden)]
+    pub fn conversion(from: &crate::Value, to: &'static str) -> Self {
         Error::Conversion {
             column: None,
             from: from.kind(),
             to,
+        }
+    }
+
+    /// Renames the target type of a conversion error (a newtype reports itself, not its
+    /// inner type); other errors pass through. For the derives.
+    #[doc(hidden)]
+    pub fn with_target(self, to: &'static str) -> Self {
+        match self {
+            Error::Conversion { column, from, .. } => Error::Conversion { column, from, to },
+            other => other,
         }
     }
 
