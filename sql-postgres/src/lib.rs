@@ -135,6 +135,10 @@ impl Executor for PostgresConnection {
     }
 
     async fn batch(&mut self, sql: &str) -> Result<()> {
+        // `RELEASE SAVEPOINT` needs no such special case: unlike `COMMIT`, PostgreSQL
+        // rejects it in an aborted transaction with 25P02 (see the
+        // `release_savepoint_of_an_aborted_transaction_fails` test).
+        //
         // `COMMIT` of an aborted transaction succeeds with the tag `ROLLBACK`, and
         // tokio-postgres does not expose the tag. A statement sent in the same simple
         // query round trip fails with `in_failed_sql_transaction` (25P02) in that

@@ -139,3 +139,7 @@ cargo test --workspace
 RUN_DOCKER_TESTS=1 cargo test -p sql-rs --test integration
 RUN_DOCKER_TESTS=1 cargo test -p sql-rs --test integration -- --ignored   # SQL Server
 ```
+
+## Changes
+
+See [CHANGELOG.md](CHANGELOG.md), which lists breaking changes separately.

@@ -1,13 +1,29 @@
 use crate::{BooleanMode, Dialect, Executor, Result, RowStream, Value};
 use std::future::Future;
 
+/// The isolation level of a transaction, set with
+/// [`TransactionOptions::isolation_level`].
+///
+/// SQLite is always serializable, so there the level only chooses how the transaction
+/// starts. [`Serializable`](Self::Serializable) sends `BEGIN IMMEDIATE`, which takes
+/// the write lock up front; every other level sends a deferred `BEGIN`. A deferred
+/// transaction that reads and then writes must upgrade its lock, and that upgrade can
+/// fail with `SQLITE_BUSY` when another connection writes first. SQLite returns it at
+/// once in that case, without waiting for the busy timeout, because waiting could
+/// deadlock. Use `Serializable` on SQLite for any transaction that will write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IsolationLevel {
     ReadUncommitted,
     ReadCommitted,
     RepeatableRead,
+    /// On SQLite, `BEGIN IMMEDIATE` (see the type's documentation).
     Serializable,
+    /// Snapshot isolation. SQL Server: `SNAPSHOT` (the database needs
+    /// `ALLOW_SNAPSHOT_ISOLATION ON`). PostgreSQL: `REPEATABLE READ`, which already is
+    /// snapshot isolation there. SQLite: a plain `BEGIN`, since SQLite is serializable,
+    /// which is stronger.
+    Snapshot,
 }
 
 impl IsolationLevel {
@@ -17,6 +33,7 @@ impl IsolationLevel {
             IsolationLevel::ReadCommitted => "READ COMMITTED",
             IsolationLevel::RepeatableRead => "REPEATABLE READ",
             IsolationLevel::Serializable => "SERIALIZABLE",
+            IsolationLevel::Snapshot => "SNAPSHOT",
         }
     }
 }
@@ -72,6 +89,9 @@ impl Dialect {
     fn begin_sql(self, isolation: Option<crate::IsolationLevel>) -> String {
         match (self, isolation) {
             (Dialect::Postgres, None) => "BEGIN".into(),
+            (Dialect::Postgres, Some(crate::IsolationLevel::Snapshot)) => {
+                "BEGIN ISOLATION LEVEL REPEATABLE READ".into()
+            }
             (Dialect::Postgres, Some(l)) => format!("BEGIN ISOLATION LEVEL {}", l.as_sql()),
             // SQLite is always serializable. Asking for it takes the write lock up
             // front, so the transaction cannot fail when it first writes.
@@ -81,8 +101,13 @@ impl Dialect {
             (Dialect::Sqlite, _) => "BEGIN".into(),
             (Dialect::SqlServer, None) => "BEGIN TRANSACTION".into(),
             (Dialect::SqlServer, Some(l)) => {
+                // The session's current level is saved first, so that it can be put back
+                // when the outermost transaction ends (see `restore_isolation_sql`).
                 format!(
-                    "SET TRANSACTION ISOLATION LEVEL {}; BEGIN TRANSACTION",
+                    "DECLARE @sql_rs_level int = (SELECT transaction_isolation_level \
+                     FROM sys.dm_exec_sessions WHERE session_id = @@SPID); \
+                     EXEC sp_set_session_context N'sql_rs_isolation', @sql_rs_level; \
+                     SET TRANSACTION ISOLATION LEVEL {}; BEGIN TRANSACTION",
                     l.as_sql()
                 )
             }
@@ -128,11 +153,20 @@ impl Dialect {
         }
     }
 
-    /// SQL Server keeps the isolation level on the session, so it is reset afterwards.
+    /// SQL Server keeps the isolation level on the session, so the level saved by
+    /// `begin_sql` is put back afterwards. `transaction_isolation_level` is 0 when the
+    /// session never set one, which means READ COMMITTED.
     fn restore_isolation_sql(self) -> Option<&'static str> {
         match self {
             Dialect::Postgres | Dialect::Sqlite => None,
-            Dialect::SqlServer => Some("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"),
+            Dialect::SqlServer => Some(
+                "DECLARE @sql_rs_level int = CONVERT(int, SESSION_CONTEXT(N'sql_rs_isolation')); \
+                 IF @sql_rs_level = 1 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED \
+                 ELSE IF @sql_rs_level = 3 SET TRANSACTION ISOLATION LEVEL REPEATABLE READ \
+                 ELSE IF @sql_rs_level = 4 SET TRANSACTION ISOLATION LEVEL SERIALIZABLE \
+                 ELSE IF @sql_rs_level = 5 SET TRANSACTION ISOLATION LEVEL SNAPSHOT \
+                 ELSE SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+            ),
         }
     }
 }
@@ -282,5 +316,46 @@ impl<E: Executor> Executor for Transaction<'_, E> {
 
     fn batch(&mut self, sql: &str) -> impl Future<Output = Result<()>> + Send {
         self.exec.batch(sql)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_maps_per_dialect() {
+        let snapshot = Some(IsolationLevel::Snapshot);
+        assert_eq!(
+            Dialect::Postgres.begin_sql(snapshot),
+            "BEGIN ISOLATION LEVEL REPEATABLE READ"
+        );
+        assert_eq!(Dialect::Sqlite.begin_sql(snapshot), "BEGIN");
+        assert!(
+            Dialect::SqlServer
+                .begin_sql(snapshot)
+                .ends_with("SET TRANSACTION ISOLATION LEVEL SNAPSHOT; BEGIN TRANSACTION")
+        );
+    }
+
+    #[test]
+    fn begin_sql_other_levels() {
+        let ser = Some(IsolationLevel::Serializable);
+        assert_eq!(Dialect::Postgres.begin_sql(None), "BEGIN");
+        assert_eq!(
+            Dialect::Postgres.begin_sql(ser),
+            "BEGIN ISOLATION LEVEL SERIALIZABLE"
+        );
+        assert_eq!(Dialect::Sqlite.begin_sql(ser), "BEGIN IMMEDIATE");
+        assert_eq!(Dialect::SqlServer.begin_sql(None), "BEGIN TRANSACTION");
+    }
+
+    #[test]
+    fn sql_server_saves_and_restores_the_session_level() {
+        let begin = Dialect::SqlServer.begin_sql(Some(IsolationLevel::ReadCommitted));
+        assert!(begin.contains("sp_set_session_context N'sql_rs_isolation'"));
+        let restore = Dialect::SqlServer.restore_isolation_sql().unwrap();
+        assert!(restore.contains("SESSION_CONTEXT(N'sql_rs_isolation')"));
+        assert!(Dialect::Postgres.restore_isolation_sql().is_none());
     }
 }

@@ -6,10 +6,20 @@ use std::collections::HashMap;
 /// * a name used several times is bound once and the placeholder reused;
 /// * a [`Value::List`] expands to a comma-separated placeholder list;
 /// * on PostgreSQL, dollar-quoted strings (`$$..$$`, `$tag$..$tag$`) and `E'..'` escape
-///   strings are copied verbatim, and a `:` directly after an identifier character or
-///   digit (an array slice such as `a[1:n]`) is not a parameter;
+///   strings are copied verbatim, and a `:` directly after an identifier character, a
+///   digit or `)` (an array slice such as `a[1:n]`) is not a parameter;
+/// * a parameter name must start with a letter or `_`, so `:2` and `:]` are never
+///   parameters on any dialect (`a[:2]`, `a[:]` are plain array slices on PostgreSQL);
 /// * string literals, quoted identifiers, comments, `::` casts, (SQL Server, SQLite)
 ///   `[bracketed]` and (SQLite) backtick identifiers are left untouched.
+///
+/// # PostgreSQL array slices
+///
+/// `a[:idx]` (a colon right after `[`, followed by a name) is still read as the
+/// parameter `idx`, because indexing an array by a bound parameter is common. A slice
+/// with the lower bound omitted and a column as the upper bound therefore needs the
+/// lower bound spelled out: `a[array_lower(a, 1):n]`, or `a[1:n]` for an array that
+/// starts at 1. A space before the colon (`a[ :n]`) does not help.
 pub fn rewrite_named_parameters(
     sql: &str,
     dialect: Dialect,
@@ -68,7 +78,7 @@ pub fn rewrite_named_parameters(
             ':' if chars
                 .get(i + 1)
                 .is_some_and(|n| n.is_alphabetic() || *n == '_')
-                && !(postgres && prev_is_ident(&chars, i)) =>
+                && !(postgres && is_slice_colon(&chars, i)) =>
             {
                 let start = i + 1;
                 let mut end = start;
@@ -120,6 +130,12 @@ fn is_ident_char(c: char) -> bool {
 
 fn prev_is_ident(chars: &[char], i: usize) -> bool {
     i > 0 && is_ident_char(chars[i - 1])
+}
+
+/// On PostgreSQL, a `:` directly after an identifier character, a digit or `)` ends an
+/// array slice's lower bound (`a[1:n]`, `a[lo:n]`, `a[array_lower(a, 1):n]`).
+fn is_slice_colon(chars: &[char], i: usize) -> bool {
+    prev_is_ident(chars, i) || (i > 0 && chars[i - 1] == ')')
 }
 
 /// If a dollar-quote tag (`$$` or `$tag$`) starts at `start`, returns its length
@@ -298,6 +314,45 @@ mod tests {
         let (out, _) =
             rewrite_named_parameters("select a[1:2]", Dialect::Postgres, &Params::new()).unwrap();
         assert_eq!(out, "select a[1:2]");
+    }
+
+    #[test]
+    fn postgres_array_slice_forms() {
+        let none = Params::new();
+        for sql in [
+            "select a[:2]",
+            "select a[:]",
+            "select a[2:]",
+            "select a[lo:n]",
+            "select a[array_lower(a, 1):n]",
+            "select (a)[1:2]",
+        ] {
+            let (out, bound) = rewrite_named_parameters(sql, Dialect::Postgres, &none).unwrap();
+            assert_eq!(out, sql);
+            assert!(bound.is_empty());
+        }
+        let i = [("n", Value::I32(3))];
+        assert_eq!(pg("select a[:n]", &i).0, "select a[$1]");
+        assert_eq!(pg("select a[ :n]", &i).0, "select a[ $1]");
+        assert_eq!(pg("select a[:n:n]", &i).0, "select a[$1:n]");
+        assert_eq!(pg("select (:n)", &i).0, "select ($1)");
+    }
+
+    #[test]
+    fn a_name_must_not_start_with_a_digit() {
+        let none = Params::new();
+        for dialect in [Dialect::Postgres, Dialect::SqlServer, Dialect::Sqlite] {
+            let (out, bound) = rewrite_named_parameters("select :2, x:", dialect, &none).unwrap();
+            assert_eq!(out, "select :2, x:");
+            assert!(bound.is_empty());
+        }
+    }
+
+    #[test]
+    fn colon_after_paren_is_a_parameter_outside_postgres() {
+        let p = params(&[("n", Value::I32(1))]);
+        let (out, _) = rewrite_named_parameters("select f(1):n", Dialect::SqlServer, &p).unwrap();
+        assert_eq!(out, "select f(1)@P1");
     }
 
     fn pg(sql: &str, pairs: &[(&str, Value)]) -> (String, Vec<Value>) {

@@ -2,7 +2,7 @@
 //! Skipped unless `RUN_DOCKER_TESTS` is set.
 
 use futures_util::TryStreamExt;
-use sql_rs::chrono::NaiveDate;
+use sql_rs::chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use sql_rs::{
     BooleanMode, ConnectionManager, Decimal, Dialect, Error, Executor, FromRow, IntoParams,
     IsolationLevel, Pool, TransactionOptions, Uuid, params,
@@ -277,6 +277,91 @@ async fn generated_keys(db: &mut impl Executor) {
     tx.rollback().await.unwrap();
 }
 
+/// `None::<T>` binds as a typed NULL of every kind and reads back as `None`.
+/// PostgreSQL and SQLite only: the column types are not valid on SQL Server.
+async fn typed_nulls(db: &mut impl Executor) {
+    let types: [&str; 14] = match db.dialect() {
+        Dialect::Postgres => [
+            "boolean",
+            "smallint",
+            "integer",
+            "bigint",
+            "real",
+            "double precision",
+            "numeric(10,2)",
+            "text",
+            "bytea",
+            "date",
+            "time",
+            "timestamp",
+            "timestamptz",
+            "uuid",
+        ],
+        _ => [
+            "integer", "integer", "integer", "integer", "real", "real", "numeric", "text", "blob",
+            "text", "text", "text", "text", "text",
+        ],
+    };
+    let columns: Vec<String> = types
+        .iter()
+        .enumerate()
+        .map(|(i, t)| format!("c{i} {t}"))
+        .collect();
+    db.update(format!("create table typed_null ({})", columns.join(", ")))
+        .execute()
+        .await
+        .unwrap();
+    let names: Vec<String> = (0..14).map(|i| format!("c{i}")).collect();
+    let marks: Vec<String> = names.iter().map(|n| format!(":{n}")).collect();
+    db.update(format!(
+        "insert into typed_null ({}) values ({})",
+        names.join(", "),
+        marks.join(", ")
+    ))
+    .param("c0", None::<bool>)
+    .param("c1", None::<i16>)
+    .param("c2", None::<i32>)
+    .param("c3", None::<i64>)
+    .param("c4", None::<f32>)
+    .param("c5", None::<f64>)
+    .param("c6", None::<Decimal>)
+    .param("c7", None::<String>)
+    .param("c8", None::<Vec<u8>>)
+    .param("c9", None::<NaiveDate>)
+    .param("c10", None::<NaiveTime>)
+    .param("c11", None::<NaiveDateTime>)
+    .param("c12", None::<DateTime<Utc>>)
+    .param("c13", None::<Uuid>)
+    .execute()
+    .await
+    .unwrap();
+
+    macro_rules! assert_none {
+        ($col:literal, $t:ty) => {
+            let v: Option<$t> = db
+                .query_scalar(concat!("select ", $col, " from typed_null"))
+                .fetch_one()
+                .await
+                .unwrap();
+            assert_eq!(v, None, "{}", $col);
+        };
+    }
+    assert_none!("c0", bool);
+    assert_none!("c1", i16);
+    assert_none!("c2", i32);
+    assert_none!("c3", i64);
+    assert_none!("c4", f32);
+    assert_none!("c5", f64);
+    assert_none!("c6", Decimal);
+    assert_none!("c7", String);
+    assert_none!("c8", Vec<u8>);
+    assert_none!("c9", NaiveDate);
+    assert_none!("c10", NaiveTime);
+    assert_none!("c11", NaiveDateTime);
+    assert_none!("c12", DateTime<Utc>);
+    assert_none!("c13", Uuid);
+}
+
 /// Needs no Docker, so it always runs.
 #[tokio::test]
 async fn sqlite() {
@@ -290,6 +375,7 @@ async fn sqlite() {
         scenario(&mut conn).await;
     }
     sqlite_behaviour().await;
+    typed_nulls(&mut SqliteConnection::connect(":memory:").await.unwrap()).await;
 
     let path = std::env::temp_dir().join(format!("sql-rs-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
@@ -394,6 +480,7 @@ async fn postgres() {
     }
 
     postgres_binding(&url).await;
+    typed_nulls(&mut PostgresConnection::connect(&url).await.unwrap()).await;
 
     // Pool: connections are reused, and a leaked transaction is rolled back on return.
     let pool: PostgresPool = PostgresPool::builder(PostgresManager::new(&url))
@@ -554,7 +641,8 @@ async fn connection_id(db: &mut impl Executor) -> Uuid {
         .unwrap()
 }
 
-/// SQL Server's session isolation level: 2 = read committed, 4 = serializable.
+/// SQL Server's session isolation level: 1 = read uncommitted, 2 = read committed,
+/// 4 = serializable, 5 = snapshot.
 async fn isolation_level(db: &mut impl Executor) -> i16 {
     db.query_scalar(
         "select transaction_isolation_level from sys.dm_exec_sessions where session_id = @@spid",
@@ -635,6 +723,95 @@ async fn sqlserver() {
         let mut conn = pool.get().await.unwrap();
         assert_eq!(connection_id(&mut *conn).await, leaked_connection, "reused");
         assert_eq!(isolation_level(&mut *conn).await, 2, "isolation restored");
+    }
+
+    // A transaction with its own isolation level puts back the level the session had,
+    // including one set through `init_sql`.
+    for (init, init_level) in [
+        ("set transaction isolation level serializable", 4),
+        ("set transaction isolation level read uncommitted", 1),
+    ] {
+        let configured = SqlServerPool::builder(SqlServerManager::new(&url))
+            .init_sql(init)
+            .max_size(1)
+            .build()
+            .unwrap();
+        let mut conn = configured.get().await.unwrap();
+        assert_eq!(isolation_level(&mut *conn).await, init_level);
+        for (level, expected) in [
+            (IsolationLevel::ReadCommitted, 2),
+            (IsolationLevel::RepeatableRead, 3),
+        ] {
+            let mut tx = conn
+                .begin_with(TransactionOptions::new().isolation_level(level))
+                .await
+                .unwrap();
+            assert_eq!(isolation_level(&mut tx).await, expected);
+            tx.commit().await.unwrap();
+            assert_eq!(
+                isolation_level(&mut *conn).await,
+                init_level,
+                "after commit"
+            );
+        }
+        let tx = conn
+            .begin_with(TransactionOptions::new().isolation_level(IsolationLevel::Serializable))
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(
+            isolation_level(&mut *conn).await,
+            init_level,
+            "after rollback"
+        );
+        // A dropped guard restores it too, on the next statement.
+        drop(
+            conn.begin_with(
+                TransactionOptions::new().isolation_level(IsolationLevel::ReadCommitted),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(isolation_level(&mut *conn).await, init_level, "after drop");
+    }
+
+    // Snapshot isolation needs a database that allows it.
+    {
+        let mut admin = SqlServerConnection::connect(&url).await.unwrap();
+        admin.batch("create database sqlrs_snap").await.unwrap();
+        admin
+            .batch("alter database sqlrs_snap set allow_snapshot_isolation on")
+            .await
+            .unwrap();
+        let snap_url = url.replace("Database=master", "Database=sqlrs_snap");
+        let mut a = SqlServerConnection::connect(&snap_url).await.unwrap();
+        let mut b = SqlServerConnection::connect(&snap_url).await.unwrap();
+        a.batch("create table snap (id int primary key, v int); insert into snap values (1, 1)")
+            .await
+            .unwrap();
+        let mut tx = a
+            .begin_with(TransactionOptions::new().isolation_level(IsolationLevel::Snapshot))
+            .await
+            .unwrap();
+        assert_eq!(isolation_level(&mut tx).await, 5);
+        let v: i32 = tx
+            .query_scalar("select v from snap where id = 1")
+            .fetch_one()
+            .await
+            .unwrap();
+        assert_eq!(v, 1);
+        b.update("update snap set v = 2 where id = 1")
+            .execute()
+            .await
+            .unwrap();
+        let v: i32 = tx
+            .query_scalar("select v from snap where id = 1")
+            .fetch_one()
+            .await
+            .unwrap();
+        assert_eq!(v, 1, "the snapshot does not see the later commit");
+        tx.commit().await.unwrap();
+        assert_eq!(isolation_level(&mut a).await, 2, "restored");
     }
 
     // A connection the server has killed fails the recycle probe and is replaced.

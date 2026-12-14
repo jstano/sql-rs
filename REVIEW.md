@@ -17,21 +17,21 @@ From the code review of 2026-12-13, which compared sql-rs with sqlx. Ticked item
 
 ## 2. Follow-ups from the fixes
 
-- [ ] Prove the tests for the SQL Server server-rollback guard and the PostgreSQL pool liveness check fail without their fixes. The pool test may pass anyway, because the client can already report `is_closed` after `pg_terminate_backend`. Make it simulate a silent network drop instead.
-- [ ] Named parameters: `arr[:n]` (a colon right after `[`) is still read as a parameter in PostgreSQL.
-- [ ] PostgreSQL: apply the failed-transaction check to `RELEASE SAVEPOINT` as well as `COMMIT`, or document why it isn't needed.
-- [ ] Add typed-NULL integration assertions for PostgreSQL and SQLite. Today they are only compile-checked.
-- [ ] Decide whether `ColumnIndex::describe` / `ColumnIndex::missing` should be public, or hidden or sealed.
-- [ ] Document the breaking changes in the README or a CHANGELOG:
-  - [ ] `Value::TypedNull`
-  - [ ] the `ValueType` bound on `Option<T>`
-  - [ ] the new `Error::Conversion` fields
+- [x] Prove the tests for the SQL Server server-rollback guard and the PostgreSQL pool liveness check fail without their fixes. The pool test may pass anyway, because the client can already report `is_closed` after `pg_terminate_backend`. Make it simulate a silent network drop instead. Done: the guard test fails with the prefix removed; the pool test now drops traffic through a TCP proxy, and fails without the probe.
+- [x] Named parameters: `arr[:n]` (a colon right after `[`) is still read as a parameter in PostgreSQL. Kept on purpose (indexing by a parameter is common) and documented; `arr[:2]`, `arr[:]` and `arr[f(x):n]` are slices.
+- [x] PostgreSQL: apply the failed-transaction check to `RELEASE SAVEPOINT` as well as `COMMIT`, or document why it isn't needed. Not needed: PostgreSQL rejects `RELEASE` in a failed transaction (25P02). Documented in `batch` and tested.
+- [x] Add typed-NULL integration assertions for PostgreSQL and SQLite. Today they are only compile-checked.
+- [x] Decide whether `ColumnIndex::describe` / `ColumnIndex::missing` should be public, or hidden or sealed. Sealed: they moved to a private supertrait.
+- [x] Document the breaking changes in the README or a CHANGELOG (in `CHANGELOG.md`):
+  - [x] `Value::TypedNull`
+  - [x] the `ValueType` bound on `Option<T>`
+  - [x] the new `Error::Conversion` fields
 
 ## 3. Lesser issues
 
-- [ ] **SQL Server isolation restore:** after a transaction with an isolation level, the session is reset to READ COMMITTED, which overwrites a level set through `init_sql`. Restore the level the session had before, or document the behaviour.
-- [ ] **SQL Server `IsolationLevel::Snapshot`:** add it.
-- [ ] **SQLite `BEGIN IMMEDIATE`:** document that only `IsolationLevel::Serializable` gives you `BEGIN IMMEDIATE`, since a plain deferred `BEGIN` fails with `SQLITE_BUSY` on lock upgrade. Alternatively, add an explicit option for it.
+- [x] **SQL Server isolation restore:** after a transaction with an isolation level, the session is reset to READ COMMITTED, which overwrites a level set through `init_sql`. Restore the level the session had before, or document the behaviour. Restored via `SESSION_CONTEXT` (SQL Server 2016+).
+- [x] **SQL Server `IsolationLevel::Snapshot`:** add it.
+- [x] **SQLite `BEGIN IMMEDIATE`:** document that only `IsolationLevel::Serializable` gives you `BEGIN IMMEDIATE`, since a plain deferred `BEGIN` fails with `SQLITE_BUSY` on lock upgrade. Alternatively, add an explicit option for it. Documented on `IsolationLevel`.
 
 ## 4. Performance
 

@@ -60,23 +60,40 @@ impl Row {
     }
 }
 
-/// A column position or name.
-pub trait ColumnIndex {
-    /// Resolves to a position in the row's values.
-    fn resolve(&self, row: &Row) -> Result<usize>;
+/// A column position (`usize`) or case-insensitive name (`&str`), accepted by
+/// [`Row::try_get`], [`Row::take`] and [`Row::value`].
+///
+/// This trait is sealed: it cannot be implemented outside sql-rs, and its lookup
+/// methods are private, so they can change without breaking callers.
+pub trait ColumnIndex: sealed::Lookup {}
 
-    /// How this index is named in errors; `i` is the resolved position.
-    fn describe(&self, _row: &Row, i: usize) -> String {
-        format!("#{i}")
-    }
+impl ColumnIndex for usize {}
+impl ColumnIndex for &str {}
 
-    /// The error for an index that resolved but has no value.
-    fn missing(&self) -> Error {
-        Error::NoSuchColumn("column has no value".to_string())
+mod sealed {
+    use super::{Error, Result, Row};
+
+    /// The lookup behind [`ColumnIndex`](super::ColumnIndex). Public in a private
+    /// module, so nothing outside this crate can name, implement or call it.
+    pub trait Lookup {
+        /// Resolves to a position in the row's values.
+        fn resolve(&self, row: &Row) -> Result<usize>;
+
+        /// How this index is named in errors; `i` is the resolved position.
+        fn describe(&self, _row: &Row, i: usize) -> String {
+            format!("#{i}")
+        }
+
+        /// The error for an index that resolved but has no value.
+        fn missing(&self) -> Error {
+            Error::NoSuchColumn("column has no value".to_string())
+        }
     }
 }
 
-impl ColumnIndex for usize {
+use sealed::Lookup;
+
+impl Lookup for usize {
     fn resolve(&self, row: &Row) -> Result<usize> {
         if *self < row.len() {
             Ok(*self)
@@ -90,7 +107,7 @@ impl ColumnIndex for usize {
     }
 }
 
-impl ColumnIndex for &str {
+impl Lookup for &str {
     fn resolve(&self, row: &Row) -> Result<usize> {
         row.columns
             .iter()

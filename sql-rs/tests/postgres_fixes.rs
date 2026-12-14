@@ -2,7 +2,12 @@
 
 use sql_rs::Executor;
 use sql_rs::postgres::{PostgresConnection, PostgresManager, PostgresPool};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use testcontainers::runners::AsyncRunner;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
 async fn start() -> Option<(
     testcontainers::ContainerAsync<testcontainers_modules::postgres::Postgres>,
@@ -114,33 +119,164 @@ async fn enum_domain_and_json_round_trip() {
     );
 }
 
+/// A TCP proxy that can silently drop the connections made so far: it keeps their
+/// sockets open but stops forwarding, as a dead network path does. Connections made
+/// afterwards work normally.
+struct Proxy {
+    port: u16,
+    freeze_before: Arc<AtomicUsize>,
+    accepted: Arc<AtomicUsize>,
+}
+
+impl Proxy {
+    async fn start(target_port: u16) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let freeze_before = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let (fb, acc) = (freeze_before.clone(), accepted.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((client, _)) = listener.accept().await else {
+                    return;
+                };
+                let id = acc.fetch_add(1, Ordering::SeqCst);
+                let server = TcpStream::connect(("127.0.0.1", target_port))
+                    .await
+                    .unwrap();
+                let (cr, cw) = client.into_split();
+                let (sr, sw) = server.into_split();
+                tokio::spawn(pump(cr, sw, id, fb.clone()));
+                tokio::spawn(pump(sr, cw, id, fb.clone()));
+            }
+        });
+        Self {
+            port,
+            freeze_before,
+            accepted,
+        }
+    }
+
+    /// Freezes every connection accepted so far.
+    fn freeze_existing(&self) {
+        self.freeze_before
+            .store(self.accepted.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+}
+
+async fn pump(
+    mut from: impl AsyncRead + Unpin,
+    mut to: impl AsyncWrite + Unpin,
+    id: usize,
+    freeze_before: Arc<AtomicUsize>,
+) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match from.read(&mut buf).await {
+            Ok(0) | Err(_) => {
+                // Hold the other side open instead of propagating the close.
+                if id < freeze_before.load(Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+                return;
+            }
+            Ok(n) => {
+                if id < freeze_before.load(Ordering::SeqCst) {
+                    continue; // black hole: neither forwarded nor closed
+                }
+                if to.write_all(&buf[..n]).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
-async fn pool_discards_a_dead_connection() {
+async fn pool_discards_a_silently_dead_connection() {
     let Some((_c, url)) = start().await else {
         return;
     };
-    let pool: PostgresPool = PostgresPool::builder(PostgresManager::new(&url))
+    let real_port: u16 = url
+        .split_whitespace()
+        .find_map(|p| p.strip_prefix("port="))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let proxy = Proxy::start(real_port).await;
+    let proxied = format!(
+        "host=127.0.0.1 port={} user=postgres password=postgres",
+        proxy.port
+    );
+    let pool: PostgresPool = PostgresPool::builder(PostgresManager::new(&proxied))
         .max_size(1)
+        .recycle_timeout(Duration::from_secs(1))
+        .wait_timeout(Duration::from_secs(10))
         .build()
         .unwrap();
-    let mut killer = PostgresConnection::connect(&url).await.unwrap();
 
-    let pid: i32 = {
+    let first: i32 = {
         let mut c = pool.get().await.unwrap();
         c.query_scalar("select pg_backend_pid()")
             .fetch_one()
             .await
             .unwrap()
     };
-    killer
-        .query_scalar::<bool>("select pg_terminate_backend(:p)")
-        .param("p", pid)
-        .fetch_one()
+
+    // The network path dies without a FIN or RST: the idle client cannot tell.
+    proxy.freeze_existing();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Without the liveness probe the dead connection is handed out and this hangs.
+    let second = tokio::time::timeout(Duration::from_secs(4), async {
+        let mut c = pool.get().await.unwrap();
+        c.query_scalar::<i32>("select pg_backend_pid()")
+            .fetch_one()
+            .await
+            .unwrap()
+    })
+    .await
+    .expect("the pool handed out a dead connection");
+    assert_ne!(first, second, "the dead connection must be replaced");
+}
+
+#[tokio::test]
+async fn release_savepoint_of_an_aborted_transaction_fails() {
+    let Some((_c, url)) = start().await else {
+        return;
+    };
+    let mut db = PostgresConnection::connect(&url).await.unwrap();
+    db.update("create table t (id int primary key)")
+        .execute()
         .await
         .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-    let mut c = pool.get().await.unwrap();
-    let one: i32 = c.query_scalar("select 1").fetch_one().await.unwrap();
-    assert_eq!(one, 1);
+    let mut outer = db.begin().await.unwrap();
+    outer
+        .update("insert into t values (1)")
+        .execute()
+        .await
+        .unwrap();
+    let mut inner = outer.begin().await.unwrap();
+    inner
+        .update("insert into t values (2)")
+        .execute()
+        .await
+        .unwrap();
+    // A swallowed error aborts the whole transaction, savepoint included.
+    assert!(
+        inner
+            .update("insert into t values (2)")
+            .execute()
+            .await
+            .is_err()
+    );
+    // RELEASE SAVEPOINT is refused (25P02), so the failure is not lost.
+    assert!(inner.commit().await.is_err());
+
+    // The failed guard leaves a pending ROLLBACK TO the savepoint, which revives the
+    // outer transaction with the work done before the savepoint intact.
+    assert_eq!(count(&mut outer, "t").await, 1);
+    outer.commit().await.unwrap();
+    assert_eq!(count(&mut db, "t").await, 1);
 }
