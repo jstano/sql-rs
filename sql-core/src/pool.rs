@@ -46,6 +46,8 @@ struct Adapter<M: ConnectionManager> {
     after_connect: Option<Hook<M::Connection>>,
     create_timeout: Option<Duration>,
     recycle_timeout: Option<Duration>,
+    /// Skip `check` for connections returned to the pool more recently than this.
+    check_after_idle: Option<Duration>,
     /// bb8 does not pass connection errors on to `get`, so they are kept here.
     last_error: LastError,
 }
@@ -92,7 +94,16 @@ impl<M: ConnectionManager> bb8::ManageConnection for Adapter<M> {
     async fn is_valid(&self, conn: &mut M::Connection) -> Result<()> {
         let result = within(self.recycle_timeout, async {
             reset_transaction(conn).await?;
-            self.manager.check(conn).await
+            // A connection the pool never saw returned has no idle time: check it.
+            let recent = matches!(
+                (self.check_after_idle, conn.tx_state().idle_for()),
+                (Some(threshold), Some(idle)) if idle < threshold
+            );
+            if recent {
+                Ok(())
+            } else {
+                self.manager.check(conn).await
+            }
         })
         .await;
         self.record(&result);
@@ -100,6 +111,8 @@ impl<M: ConnectionManager> bb8::ManageConnection for Adapter<M> {
     }
 
     fn has_broken(&self, conn: &mut M::Connection) -> bool {
+        // bb8 calls this when a connection comes back, which is when idling starts.
+        conn.tx_state().mark_returned();
         conn.tx_state().is_dirty() || self.manager.is_closed(conn)
     }
 }
@@ -150,6 +163,8 @@ impl<M: ConnectionManager> Pool<M> {
             create_timeout: Some(DEFAULT_TIMEOUT),
             recycle_timeout: Some(DEFAULT_TIMEOUT),
             rollback_timeout: DEFAULT_TIMEOUT,
+            test_on_check_out: true,
+            check_after_idle: None,
             init_sql: Vec::new(),
             after_connect: None,
         }
@@ -200,6 +215,8 @@ impl<M: ConnectionManager> Pool<M> {
 /// | `idle_timeout` | 10 minutes |
 /// | `max_lifetime` | 30 minutes |
 /// | `wait_timeout`, `create_timeout`, `recycle_timeout`, `rollback_timeout` | 30 seconds |
+/// | `test_on_check_out` | `true` |
+/// | `check_after_idle` | none (check every checkout) |
 #[must_use]
 pub struct PoolBuilder<M: ConnectionManager> {
     manager: M,
@@ -211,6 +228,8 @@ pub struct PoolBuilder<M: ConnectionManager> {
     create_timeout: Option<Duration>,
     recycle_timeout: Option<Duration>,
     rollback_timeout: Duration,
+    test_on_check_out: bool,
+    check_after_idle: Option<Duration>,
     init_sql: Vec<String>,
     after_connect: Option<Hook<M::Connection>>,
 }
@@ -255,6 +274,36 @@ impl<M: ConnectionManager> PoolBuilder<M> {
     /// Limit for checking a connection before it is handed out.
     pub fn recycle_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
         self.recycle_timeout = timeout.into();
+        self
+    }
+
+    /// Whether [`ConnectionManager::check`] runs each time [`Pool::get`] hands out an
+    /// idle connection (default `true`). On SQL Server the check is a `SELECT 1` round
+    /// trip per `get`.
+    ///
+    /// Turning it off saves that round trip, but a connection whose socket died
+    /// silently (a firewall dropping idle flows, a server restart) is handed out as if
+    /// healthy and the first statement on it fails. Only a connection the driver
+    /// already knows is closed ([`ConnectionManager::is_closed`]) is still discarded,
+    /// and `max_lifetime` / `idle_timeout` bound how long a dead one can linger. A
+    /// transaction left open by a returned connection is still rolled back or the
+    /// connection discarded, with or without the check.
+    pub fn test_on_check_out(mut self, test: bool) -> Self {
+        self.test_on_check_out = test;
+        self
+    }
+
+    /// Runs the check only for connections that have sat idle in the pool at least
+    /// this long; ones returned more recently are handed out untested. `None` (the
+    /// default) checks every checkout. Ignored when
+    /// [`test_on_check_out`](Self::test_on_check_out) is `false`.
+    ///
+    /// A middle ground for busy pools: a hot connection saves the round trip, while one
+    /// that idled long enough to be dropped by a middlebox is still verified. What you
+    /// lose is the same as for `test_on_check_out(false)`, but only within the
+    /// threshold: a socket that dies right after use is handed out untested.
+    pub fn check_after_idle(mut self, idle: impl Into<Option<Duration>>) -> Self {
+        self.check_after_idle = idle.into();
         self
     }
 
@@ -307,6 +356,7 @@ impl<M: ConnectionManager> PoolBuilder<M> {
             self.create_timeout,
             self.recycle_timeout,
             Some(self.rollback_timeout),
+            self.check_after_idle,
         ];
         if durations.into_iter().flatten().any(|d| d.is_zero()) {
             return Err(invalid("timeouts and lifetimes must be greater than zero"));
@@ -326,6 +376,7 @@ impl<M: ConnectionManager> PoolBuilder<M> {
             after_connect: self.after_connect,
             create_timeout: self.create_timeout,
             recycle_timeout: self.recycle_timeout,
+            check_after_idle: self.check_after_idle,
             last_error: last_error.clone(),
         };
         let pool = bb8::Pool::builder()
@@ -333,6 +384,7 @@ impl<M: ConnectionManager> PoolBuilder<M> {
             .min_idle(self.min_idle)
             .idle_timeout(self.idle_timeout)
             .max_lifetime(self.max_lifetime)
+            .test_on_check_out(self.test_on_check_out)
             .connection_timeout(self.wait_timeout.unwrap_or(FOREVER))
             .reaper_rate(reaper_rate)
             .build_unchecked(adapter);
@@ -429,11 +481,16 @@ mod tests {
         fail_rollback: Arc<AtomicBool>,
         hang_rollback: Arc<AtomicBool>,
         hang_begin: Arc<AtomicBool>,
+        fail_checks: Arc<AtomicUsize>,
+        checks: Arc<AtomicUsize>,
     }
 
     impl Log {
         fn sql(&self) -> Vec<String> {
             self.sql.lock().unwrap().clone()
+        }
+        fn checks(&self) -> usize {
+            self.checks.load(Ordering::SeqCst)
         }
         fn created(&self) -> usize {
             self.created.load(Ordering::SeqCst)
@@ -493,6 +550,14 @@ mod tests {
         }
 
         async fn check(&self, _: &mut Fake) -> Result<()> {
+            self.0.checks.fetch_add(1, Ordering::SeqCst);
+            let failing =
+                self.0
+                    .fail_checks
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            if failing.is_ok() {
+                return Err(Error::NoRows);
+            }
             Ok(())
         }
     }
@@ -674,5 +739,89 @@ mod tests {
         ] {
             assert!(matches!(bad.build(), Err(Error::InvalidPoolConfig(_))));
         }
+    }
+
+    #[tokio::test]
+    async fn check_runs_on_every_checkout_by_default() {
+        let log = Log::default();
+        let pool = builder(&log).build().unwrap();
+        for _ in 0..3 {
+            drop(pool.get().await.unwrap());
+        }
+        // bb8 also checks a connection it has just opened.
+        assert_eq!(log.created(), 1);
+        assert_eq!(log.checks(), 3);
+    }
+
+    #[tokio::test]
+    async fn check_is_skipped_when_disabled() {
+        let log = Log::default();
+        let pool = builder(&log).test_on_check_out(false).build().unwrap();
+        for _ in 0..3 {
+            drop(pool.get().await.unwrap());
+        }
+        assert_eq!(log.checks(), 0);
+        assert_eq!(log.created(), 1);
+    }
+
+    #[tokio::test]
+    async fn failing_check_replaces_the_connection_only_when_enabled() {
+        let log = Log::default();
+        let pool = builder(&log).build().unwrap();
+        drop(pool.get().await.unwrap());
+        log.fail_checks.store(1, Ordering::SeqCst);
+        // The idle connection fails its check, so a new one is opened and checked.
+        drop(pool.get().await.unwrap());
+        assert_eq!(log.created(), 2);
+
+        let log = Log::default();
+        let pool = builder(&log).test_on_check_out(false).build().unwrap();
+        drop(pool.get().await.unwrap());
+        log.fail_checks.store(1, Ordering::SeqCst);
+        drop(pool.get().await.unwrap());
+        assert_eq!(log.created(), 1, "dead connection handed out unchecked");
+        assert_eq!(log.checks(), 0);
+    }
+
+    #[tokio::test]
+    async fn check_after_idle_skips_recently_used_connections() {
+        let log = Log::default();
+        let idle = SHORT * 3;
+        let pool = builder(&log).check_after_idle(idle).build().unwrap();
+        drop(pool.get().await.unwrap());
+        drop(pool.get().await.unwrap());
+        // Only the brand-new connection, which was never returned, is checked.
+        assert_eq!(log.checks(), 1, "returned just now");
+
+        tokio::time::sleep(idle + SHORT).await;
+        drop(pool.get().await.unwrap());
+        assert_eq!(log.checks(), 2, "idle long enough");
+
+        // Using it again restarts the idle clock.
+        drop(pool.get().await.unwrap());
+        assert_eq!(log.checks(), 2);
+    }
+
+    #[tokio::test]
+    async fn check_after_idle_still_replaces_a_stale_dead_connection() {
+        let log = Log::default();
+        let idle = SHORT;
+        let pool = builder(&log).check_after_idle(idle).build().unwrap();
+        drop(pool.get().await.unwrap());
+        log.fail_checks.store(1, Ordering::SeqCst);
+        tokio::time::sleep(idle * 2).await;
+        drop(pool.get().await.unwrap());
+        assert_eq!(log.created(), 2);
+    }
+
+    #[tokio::test]
+    async fn disabled_check_still_rolls_back_leaked_transactions() {
+        let log = Log::default();
+        let pool = builder(&log).test_on_check_out(false).build().unwrap();
+        leak_transaction(&pool).await;
+        pause().await;
+        let _conn = pool.get().await.unwrap();
+        assert_eq!(log.sql(), ["BEGIN", "ROLLBACK"]);
+        assert_eq!(log.created(), 1);
     }
 }

@@ -37,6 +37,7 @@ where
 pub struct PostgresManager {
     config: String,
     boolean_mode: BooleanMode,
+    statement_cache_capacity: usize,
     connector: Connector,
 }
 
@@ -46,6 +47,7 @@ impl PostgresManager {
         Self {
             config: config.into(),
             boolean_mode: BooleanMode::Native,
+            statement_cache_capacity: crate::cache::DEFAULT_CAPACITY,
             connector: connector(NoTls),
         }
     }
@@ -68,6 +70,13 @@ impl PostgresManager {
         self.boolean_mode = boolean_mode;
         self
     }
+
+    /// Sets the prepared statement cache size of every connection; see
+    /// [`PostgresConnection::with_statement_cache_capacity`]. 0 turns it off.
+    pub fn with_statement_cache_capacity(mut self, capacity: usize) -> Self {
+        self.statement_cache_capacity = capacity;
+        self
+    }
 }
 
 impl ConnectionManager for PostgresManager {
@@ -75,7 +84,9 @@ impl ConnectionManager for PostgresManager {
 
     async fn connect(&self) -> Result<PostgresConnection> {
         let client = (self.connector)(self.config.clone()).await?;
-        Ok(PostgresConnection::new(client).with_boolean_mode(self.boolean_mode))
+        Ok(PostgresConnection::new(client)
+            .with_boolean_mode(self.boolean_mode)
+            .with_statement_cache_capacity(self.statement_cache_capacity))
     }
 
     async fn check(&self, conn: &mut PostgresConnection) -> Result<()> {

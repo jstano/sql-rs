@@ -2,6 +2,7 @@
 
 mod convert;
 mod pool;
+mod varchar;
 
 use futures_util::TryStreamExt;
 use futures_util::io::{AsyncRead, AsyncWrite};
@@ -18,6 +19,7 @@ pub use tiberius;
 pub struct SqlServerConnection<S: AsyncRead + AsyncWrite + Unpin + Send = Compat<TcpStream>> {
     client: Client<S>,
     boolean_mode: BooleanMode,
+    unicode_strings: bool,
     tx: TxState,
 }
 
@@ -27,12 +29,37 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> SqlServerConnection<S> {
         Self {
             client,
             boolean_mode: BooleanMode::Native,
+            unicode_strings: true,
             tx: TxState::default(),
         }
     }
 
     pub fn with_boolean_mode(mut self, boolean_mode: BooleanMode) -> Self {
         self.boolean_mode = boolean_mode;
+        self
+    }
+
+    /// Chooses how string parameters are sent. `true` (the default) binds them
+    /// as `nvarchar`. `false` binds them as `varchar`, the equivalent of JDBC's
+    /// `sendStringParametersAsUnicode=false`: comparing an indexed `varchar`
+    /// column with an `nvarchar` parameter converts the column and scans, while
+    /// a `varchar` parameter gets an index seek.
+    ///
+    /// tiberius cannot send a `varchar` parameter, so every placeholder bound
+    /// to a non-null string is rewritten to `CAST(@Pn AS varchar(8000))`
+    /// (`varchar(max)` above 8000 bytes). Trade-offs: characters outside the
+    /// code page of the database's default collation are lost (replaced by
+    /// `?`), the cast uses that default collation (not the column's), and
+    /// `nvarchar` columns compared with these parameters pay the conversion
+    /// instead. Typed NULLs stay `nvarchar`. Use it only when the string
+    /// columns are `varchar`.
+    ///
+    /// A `CAST` is an expression, so a string parameter can then no longer be
+    /// passed where T-SQL wants a constant or a variable, such as a stored
+    /// procedure argument (`exec p @P1`). Run those on a connection with the
+    /// default.
+    pub fn with_unicode_strings(mut self, unicode_strings: bool) -> Self {
+        self.unicode_strings = unicode_strings;
         self
     }
 
@@ -77,6 +104,18 @@ impl SqlServerConnection {
         }
         config.encryption(EncryptionLevel::Required);
         config
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> SqlServerConnection<S> {
+    /// Applies the `varchar` rewrite (if enabled), then the transaction guard.
+    fn prepare_sql(&self, sql: String, params: &[Value]) -> String {
+        let sql = if self.unicode_strings {
+            sql
+        } else {
+            varchar::cast_text_params(&sql, params)
+        };
+        guard_sql(sql, self.tx.in_transaction())
     }
 }
 
@@ -171,7 +210,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Executor for SqlServerConnection<
     }
 
     fn stream_rows(&mut self, sql: String, params: Vec<Value>) -> RowStream<'_> {
-        let sql = guard_sql(sql, self.tx.in_transaction());
+        let sql = self.prepare_sql(sql, &params);
         let client = &mut self.client;
         Box::pin(async_stream::try_stream! {
             let query = bind_all(sql, &params)?;
@@ -196,7 +235,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Executor for SqlServerConnection<
     }
 
     async fn run(&mut self, sql: String, params: Vec<Value>) -> Result<u64> {
-        let sql = guard_sql(sql, self.tx.in_transaction());
+        let sql = self.prepare_sql(sql, &params);
         let result = bind_all(sql, &params)?
             .execute(&mut self.client)
             .await

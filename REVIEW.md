@@ -35,11 +35,11 @@ From the code review of 2026-12-13, which compared sql-rs with sqlx. Ticked item
 
 ## 4. Performance
 
-- [ ] **PostgreSQL statement cache:** add a per-connection LRU cache of prepared statements, to remove the extra Parse round trip on every query. sqlx keeps 100 by default.
-- [ ] **SQLite statement cache:** use `prepare_cached` instead of `prepare`.
-- [ ] **SQL Server strings as `varchar`:** add an option to bind strings as `varchar` instead of `nvarchar`, so indexed `varchar` columns get seeks. This is the equivalent of JDBC's `sendStringParametersAsUnicode=false`.
-- [ ] **Pool health check:** make the check on every checkout configurable. On SQL Server it costs a `SELECT 1` round trip per `get`.
-- [ ] **`FromRow` column lookup:** resolve each field's column index once per query instead of searching by name on every row.
+- [x] **PostgreSQL statement cache:** add a per-connection LRU cache of prepared statements, to remove the extra Parse round trip on every query. sqlx keeps 100 by default. Done: `PostgresConnection` keeps 100 prepared statements keyed by SQL text (`with_statement_cache_capacity`, also on `PostgresManager`, 0 disables); a stale-plan error evicts the entry and is retried once outside a transaction.
+- [x] **SQLite statement cache:** use `prepare_cached` instead of `prepare`. Done: 100 statements per connection. Column names are now read after the first step, since SQLite re-prepares a cached `select *` there after a schema change.
+- [x] **SQL Server strings as `varchar`:** add an option to bind strings as `varchar` instead of `nvarchar`, so indexed `varchar` columns get seeks. This is the equivalent of JDBC's `sendStringParametersAsUnicode=false`. Done: `with_unicode_strings(false)` on `SqlServerConnection` / `SqlServerManager`; tiberius cannot send `varchar`, so text placeholders are rewritten to `CAST(@Pn AS varchar(8000|max))`, which rules them out as stored procedure arguments.
+- [x] **Pool health check:** make the check on every checkout configurable. On SQL Server it costs a `SELECT 1` round trip per `get`. Done: `PoolBuilder::test_on_check_out(bool)` (default true) and `check_after_idle(Duration)`, which checks only connections idle that long.
+- [x] **`FromRow` column lookup:** resolve each field's column index once per query instead of searching by name on every row. Done: the derive resolves column positions once per result set via a `ColumnPlan` that `Query` keeps per stream (`FromRow::from_row_planned`); errors are unchanged.
 
 ## 5. Missing features
 

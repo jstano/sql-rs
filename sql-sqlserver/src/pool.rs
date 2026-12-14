@@ -10,6 +10,7 @@ pub type SqlServerPool = sql_core::Pool<SqlServerManager>;
 pub struct SqlServerManager {
     ado_string: String,
     boolean_mode: BooleanMode,
+    unicode_strings: bool,
 }
 
 impl SqlServerManager {
@@ -18,11 +19,19 @@ impl SqlServerManager {
         Self {
             ado_string: ado_string.into(),
             boolean_mode: BooleanMode::Native,
+            unicode_strings: true,
         }
     }
 
     pub fn with_boolean_mode(mut self, boolean_mode: BooleanMode) -> Self {
         self.boolean_mode = boolean_mode;
+        self
+    }
+
+    /// See [`SqlServerConnection::with_unicode_strings`]. `false` binds string
+    /// parameters as `varchar`.
+    pub fn with_unicode_strings(mut self, unicode_strings: bool) -> Self {
+        self.unicode_strings = unicode_strings;
         self
     }
 }
@@ -33,7 +42,8 @@ impl ConnectionManager for SqlServerManager {
     async fn connect(&self) -> Result<SqlServerConnection> {
         Ok(SqlServerConnection::connect(&self.ado_string)
             .await?
-            .with_boolean_mode(self.boolean_mode))
+            .with_boolean_mode(self.boolean_mode)
+            .with_unicode_strings(self.unicode_strings))
     }
 
     async fn check(&self, conn: &mut SqlServerConnection) -> Result<()> {

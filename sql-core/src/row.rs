@@ -1,4 +1,4 @@
-use crate::{Error, Result, Value};
+use crate::{ColumnPlan, Error, Result, Value};
 use std::sync::Arc;
 
 /// A result row: column names plus backend-agnostic [`Value`]s.
@@ -22,6 +22,33 @@ impl Row {
 
     pub fn columns(&self) -> &[String] {
         &self.columns
+    }
+
+    #[doc(hidden)]
+    pub fn columns_arc(&self) -> &Arc<[String]> {
+        &self.columns
+    }
+
+    /// The position of the first column named `name` (case-insensitive) that has a value.
+    pub(crate) fn position(&self, name: &str) -> Option<usize> {
+        self.columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(name))
+            .filter(|i| *i < self.values.len())
+    }
+
+    /// [`take`](Self::take) for a field of a derived `FromRow`, by the position `plan`
+    /// resolved for it. Errors name the column `name`, as `take(name)` does.
+    #[doc(hidden)]
+    pub fn take_planned<T>(&mut self, plan: &ColumnPlan, field: usize, name: &str) -> Result<T>
+    where
+        T: TryFrom<Value, Error = Error>,
+    {
+        let missing = || Error::NoSuchColumn(name.to_string());
+        let i = plan.index(field).ok_or_else(missing)?;
+        let slot = self.values.get_mut(i).ok_or_else(missing)?;
+        let value = std::mem::replace(slot, Value::Null);
+        T::try_from(value).map_err(|e| e.in_column(|| name.to_string()))
     }
 
     pub fn len(&self) -> usize {
@@ -109,10 +136,7 @@ impl Lookup for usize {
 
 impl Lookup for &str {
     fn resolve(&self, row: &Row) -> Result<usize> {
-        row.columns
-            .iter()
-            .position(|c| c.eq_ignore_ascii_case(self))
-            .filter(|i| *i < row.values.len())
+        row.position(self)
             .ok_or_else(|| Error::NoSuchColumn((*self).to_string()))
     }
 

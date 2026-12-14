@@ -68,9 +68,21 @@ pub struct TxState {
     pending_rollback: Option<usize>,
     /// The session isolation level was changed and must be restored afterwards.
     isolation_changed: bool,
+    /// When the pool last took the connection back; see `PoolBuilder::check_after_idle`.
+    returned_at: Option<std::time::Instant>,
 }
 
 impl TxState {
+    /// Records that the pool has just taken the connection back.
+    pub(crate) fn mark_returned(&mut self) {
+        self.returned_at = Some(std::time::Instant::now());
+    }
+
+    /// How long ago the pool took the connection back, if it ever did.
+    pub(crate) fn idle_for(&self) -> Option<std::time::Duration> {
+        self.returned_at.map(|at| at.elapsed())
+    }
+
     /// Whether the connection has a transaction open (including one awaiting its
     /// deferred rollback).
     pub fn in_transaction(&self) -> bool {

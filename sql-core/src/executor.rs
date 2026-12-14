@@ -74,17 +74,21 @@ pub trait Executor: Send {
         Self: Sized,
         T: FromRow + Send + 'static,
     {
-        Query::new(self, sql.into(), Box::new(T::from_row))
+        Query::new(
+            self,
+            sql.into(),
+            Box::new(|row, plan| T::from_row_planned(row, plan)),
+        )
     }
 
     /// A `select` whose rows are built by `mapper`.
-    fn query_map<T, F>(&mut self, sql: impl Into<String>, mapper: F) -> Query<'_, Self, T>
+    fn query_map<T, F>(&mut self, sql: impl Into<String>, mut mapper: F) -> Query<'_, Self, T>
     where
         Self: Sized,
         T: Send + 'static,
         F: FnMut(&mut Row) -> Result<T> + Send + 'static,
     {
-        Query::new(self, sql.into(), Box::new(mapper))
+        Query::new(self, sql.into(), Box::new(move |row, _| mapper(row)))
     }
 
     /// A `select` returning the first column of each row as `T`.
@@ -93,7 +97,7 @@ pub trait Executor: Send {
         Self: Sized,
         T: TryFrom<Value, Error = crate::Error> + Send + 'static,
     {
-        Query::new(self, sql.into(), Box::new(|row| row.take::<T>(0)))
+        Query::new(self, sql.into(), Box::new(|row, _| row.take::<T>(0)))
     }
 
     /// An `insert` / `update` / `delete` (or DDL) statement.

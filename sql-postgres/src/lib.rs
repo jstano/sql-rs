@@ -1,15 +1,17 @@
 //! PostgreSQL backend for sql-rs, built on `tokio-postgres`.
 
+mod cache;
 mod convert;
 mod pool;
 
+use cache::{StatementCache, is_stale};
 use futures_util::TryStreamExt;
 use sql_core::{BooleanMode, Dialect, Error, Executor, Result, Row, RowStream, TxState, Value};
 use std::sync::Arc;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::types::ToSql;
-use tokio_postgres::{Client, NoTls, Socket};
+use tokio_postgres::{Client, NoTls, Socket, Statement};
 
 pub use pool::{PostgresManager, PostgresPool};
 pub use tokio_postgres;
@@ -19,6 +21,7 @@ pub struct PostgresConnection {
     client: Client,
     boolean_mode: BooleanMode,
     tx: TxState,
+    statements: StatementCache,
 }
 
 impl PostgresConnection {
@@ -28,6 +31,7 @@ impl PostgresConnection {
             client,
             boolean_mode: BooleanMode::Native,
             tx: TxState::default(),
+            statements: StatementCache::new(cache::DEFAULT_CAPACITY),
         }
     }
 
@@ -47,6 +51,19 @@ impl PostgresConnection {
 
     pub fn with_boolean_mode(mut self, boolean_mode: BooleanMode) -> Self {
         self.boolean_mode = boolean_mode;
+        self
+    }
+
+    /// Sets how many prepared statements the connection keeps (default 100, least
+    /// recently used evicted first). 0 turns the cache off: every statement is then
+    /// prepared, run and closed again.
+    ///
+    /// A cached statement can go stale after DDL (`cached plan must not change result
+    /// type`, or a dropped type). Outside a transaction the entry is then dropped and the
+    /// statement is prepared again and retried once. Inside a transaction the error has
+    /// already aborted it, so the entry is only dropped and the error is returned.
+    pub fn with_statement_cache_capacity(mut self, capacity: usize) -> Self {
+        self.statements.set_capacity(capacity);
         self
     }
 
@@ -91,6 +108,48 @@ fn as_params(values: &[Value]) -> Vec<convert::PgParam<'_>> {
     values.iter().map(convert::PgParam).collect()
 }
 
+/// Runs `f` with the prepared statement for `sql`, taken from `cache` when present.
+///
+/// When a cached statement fails as stale (see [`is_stale`]) it is evicted, and outside a
+/// transaction `sql` is prepared again and `f` retried once.
+async fn with_statement<T, F, Fut>(
+    client: &Client,
+    cache: &mut StatementCache,
+    in_transaction: bool,
+    sql: &str,
+    f: F,
+) -> Result<T>
+where
+    F: Fn(Statement) -> Fut,
+    Fut: Future<Output = std::result::Result<T, tokio_postgres::Error>>,
+{
+    let cached = cache.get(sql).cloned();
+    let hit = cached.is_some();
+    let statement = match cached {
+        Some(statement) => statement,
+        None => client.prepare(sql).await.map_err(Error::driver)?,
+    };
+    match f(statement.clone()).await {
+        Ok(value) => {
+            if !hit {
+                cache.insert(sql.to_owned(), statement);
+            }
+            Ok(value)
+        }
+        Err(e) if hit && is_stale(&e) => {
+            cache.remove(sql);
+            if in_transaction {
+                return Err(Error::driver(e));
+            }
+            let statement = client.prepare(sql).await.map_err(Error::driver)?;
+            let value = f(statement.clone()).await.map_err(Error::driver)?;
+            cache.insert(sql.to_owned(), statement);
+            Ok(value)
+        }
+        Err(e) => Err(Error::driver(e)),
+    }
+}
+
 impl Executor for PostgresConnection {
     fn dialect(&self) -> Dialect {
         Dialect::Postgres
@@ -106,10 +165,16 @@ impl Executor for PostgresConnection {
 
     fn stream_rows(&mut self, sql: String, params: Vec<Value>) -> RowStream<'_> {
         let client = &self.client;
+        let cache = &mut self.statements;
+        let in_transaction = self.tx.in_transaction();
         Box::pin(async_stream::try_stream! {
             let owned = as_params(&params);
-            let refs = owned.iter().map(|p| p as &(dyn ToSql + Sync));
-            let stream = client.query_raw(&sql, refs).await.map_err(Error::driver)?;
+            let owned = &owned;
+            let stream = with_statement(client, cache, in_transaction, &sql, |statement| async move {
+                let refs = owned.iter().map(|p| p as &(dyn ToSql + Sync));
+                client.query_raw(&statement, refs).await
+            })
+            .await?;
             futures_util::pin_mut!(stream);
 
             let mut columns: Option<Arc<[String]>> = None;
@@ -128,10 +193,16 @@ impl Executor for PostgresConnection {
     async fn run(&mut self, sql: String, params: Vec<Value>) -> Result<u64> {
         let owned = as_params(&params);
         let refs: Vec<&(dyn ToSql + Sync)> = owned.iter().map(|p| p as _).collect();
-        self.client
-            .execute(&sql, &refs)
-            .await
-            .map_err(Error::driver)
+        let client = &self.client;
+        let refs = &refs;
+        with_statement(
+            client,
+            &mut self.statements,
+            self.tx.in_transaction(),
+            &sql,
+            |statement| async move { client.execute(&statement, refs).await },
+        )
+        .await
     }
 
     async fn batch(&mut self, sql: &str) -> Result<()> {

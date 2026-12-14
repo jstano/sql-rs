@@ -29,7 +29,7 @@ mod value;
 
 pub use error::{Error, Result};
 pub use executor::{Dialect, Executor, RowStream};
-pub use from_row::FromRow;
+pub use from_row::{ColumnPlan, FromRow};
 pub use named::rewrite_named_parameters;
 pub use params::{BooleanMode, IntoParams, Params};
 pub use pool::{

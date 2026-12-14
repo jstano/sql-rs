@@ -18,4 +18,5 @@ rust_decimal.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
+futures-util.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }

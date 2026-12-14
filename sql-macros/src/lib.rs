@@ -97,10 +97,31 @@ fn from_row(input: &DeriveInput, Parsed { krate, fields }: Parsed) -> TokenStrea
             quote!(#ident: row.take(#column)?)
         }
     });
+    let names = fields.iter().filter(|f| !f.skip).map(|f| &f.name);
+    let mut slot = 0usize;
+    let planned = fields.iter().map(|f| {
+        let ident = &f.ident;
+        if f.skip {
+            quote!(#ident: ::core::default::Default::default())
+        } else {
+            let column = &f.name;
+            let i = slot;
+            slot += 1;
+            quote!(#ident: row.take_planned(plan, #i, #column)?)
+        }
+    });
     quote! {
         impl #impl_generics #krate::FromRow for #name #ty_generics #where_clause {
             fn from_row(row: &mut #krate::Row) -> #krate::Result<Self> {
                 ::core::result::Result::Ok(Self { #(#inits),* })
+            }
+
+            fn from_row_planned(
+                row: &mut #krate::Row,
+                plan: &mut #krate::ColumnPlan,
+            ) -> #krate::Result<Self> {
+                plan.prepare(row, &[#(#names),*]);
+                ::core::result::Result::Ok(Self { #(#planned),* })
             }
         }
     }

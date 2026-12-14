@@ -1,11 +1,12 @@
 use crate::transaction::flush;
 use crate::{
-    Dialect, Error, Executor, IntoParams, Params, Result, Row, Value, rewrite_named_parameters,
+    ColumnPlan, Dialect, Error, Executor, IntoParams, Params, Result, Row, Value,
+    rewrite_named_parameters,
 };
 use futures_util::{Stream, TryStreamExt};
 use std::borrow::Cow;
 
-type Mapper<T> = Box<dyn FnMut(&mut Row) -> Result<T> + Send>;
+type Mapper<T> = Box<dyn FnMut(&mut Row, &mut ColumnPlan) -> Result<T> + Send>;
 
 /// A `select` with named parameters. Nothing runs until one of the `fetch*` methods is
 /// awaited.
@@ -52,8 +53,9 @@ impl<'e, E: Executor, T: Send + 'static> Query<'e, E, T> {
             let (text, bound) = rewrite_named_parameters(&text, exec.dialect(), &params)?;
             flush(exec).await?;
             let mut rows = exec.stream_rows(text, bound);
+            let mut plan = ColumnPlan::new();
             while let Some(mut row) = rows.try_next().await? {
-                yield mapper(&mut row)?;
+                yield mapper(&mut row, &mut plan)?;
             }
         }
     }

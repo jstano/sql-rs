@@ -3,6 +3,9 @@ use sql_core::{Error, Result};
 use std::path::PathBuf;
 use tokio::sync::{mpsc, oneshot};
 
+/// Prepared statements kept per connection (rusqlite's default is 16).
+pub(crate) const STATEMENT_CACHE: usize = 100;
+
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
 /// The thread that owns a `rusqlite::Connection`. It closes the database and exits once
@@ -31,6 +34,7 @@ impl Worker {
                         return;
                     }
                 };
+                conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
                 let _ = opened.send(Ok(()));
                 while let Some(job) = queue.blocking_recv() {
                     job(&mut conn);
