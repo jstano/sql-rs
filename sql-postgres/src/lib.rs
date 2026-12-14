@@ -2,9 +2,11 @@
 
 mod cache;
 mod convert;
+mod error;
 mod pool;
 
 use cache::{StatementCache, is_stale};
+use error::db_error;
 use futures_util::TryStreamExt;
 use sql_core::{BooleanMode, Dialect, Error, Executor, Result, Row, RowStream, TxState, Value};
 use std::sync::Arc;
@@ -78,8 +80,8 @@ where
     T: MakeTlsConnect<Socket> + 'static,
     T::Stream: Send + 'static,
 {
-    let config: tokio_postgres::Config = config.parse().map_err(Error::driver)?;
-    let (client, connection) = config.connect(tls).await.map_err(Error::driver)?;
+    let config: tokio_postgres::Config = config.parse().map_err(db_error)?;
+    let (client, connection) = config.connect(tls).await.map_err(db_error)?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -127,7 +129,7 @@ where
     let hit = cached.is_some();
     let statement = match cached {
         Some(statement) => statement,
-        None => client.prepare(sql).await.map_err(Error::driver)?,
+        None => client.prepare(sql).await.map_err(db_error)?,
     };
     match f(statement.clone()).await {
         Ok(value) => {
@@ -139,14 +141,14 @@ where
         Err(e) if hit && is_stale(&e) => {
             cache.remove(sql);
             if in_transaction {
-                return Err(Error::driver(e));
+                return Err(db_error(e));
             }
-            let statement = client.prepare(sql).await.map_err(Error::driver)?;
-            let value = f(statement.clone()).await.map_err(Error::driver)?;
+            let statement = client.prepare(sql).await.map_err(db_error)?;
+            let value = f(statement.clone()).await.map_err(db_error)?;
             cache.insert(sql.to_owned(), statement);
             Ok(value)
         }
-        Err(e) => Err(Error::driver(e)),
+        Err(e) => Err(db_error(e)),
     }
 }
 
@@ -178,7 +180,7 @@ impl Executor for PostgresConnection {
             futures_util::pin_mut!(stream);
 
             let mut columns: Option<Arc<[String]>> = None;
-            while let Some(row) = stream.try_next().await.map_err(Error::driver)? {
+            while let Some(row) = stream.try_next().await.map_err(db_error)? {
                 let columns = columns
                     .get_or_insert_with(|| row.columns().iter().map(|c| c.name().to_string()).collect())
                     .clone();
@@ -220,9 +222,9 @@ impl Executor for PostgresConnection {
                 Err(e) if e.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => {
                     Err(Error::driver(AbortedTransaction))
                 }
-                Err(e) => Err(Error::driver(e)),
+                Err(e) => Err(db_error(e)),
             };
         }
-        self.client.batch_execute(sql).await.map_err(Error::driver)
+        self.client.batch_execute(sql).await.map_err(db_error)
     }
 }

@@ -98,7 +98,7 @@ impl ConnectionManager for PostgresManager {
             .simple_query("")
             .await
             .map(drop)
-            .map_err(Error::driver)
+            .map_err(crate::error::db_error)
     }
 
     fn is_closed(&self, conn: &mut PostgresConnection) -> bool {

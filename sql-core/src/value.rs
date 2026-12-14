@@ -24,6 +24,10 @@ pub enum Value {
     Uuid(Uuid),
     /// A collection; expands to `$1, $2, $3` in an `in (:name)` clause.
     List(Vec<Value>),
+    /// A collection bound as ONE parameter (PostgreSQL arrays: `= any(:ids)`), unlike
+    /// [`Value::List`], which expands to one placeholder per element. Build it with
+    /// [`Array`]. SQL Server and SQLite do not support it.
+    Array(Vec<Value>),
     /// A NULL that remembers its SQL type. `None::<T>` binds as this, because SQL Server
     /// will not convert an untyped (nvarchar) NULL to `varbinary` and other types.
     /// [`Value::Null`] stays the untyped NULL (what result rows contain).
@@ -48,6 +52,7 @@ pub enum NullKind {
     DateTime,
     DateTimeUtc,
     Uuid,
+    Array,
 }
 
 /// A type that knows what NULL of its SQL type looks like, so `Option<T>` can bind
@@ -87,6 +92,7 @@ impl Value {
             Value::DateTimeUtc(_) => "DateTimeUtc".into(),
             Value::Uuid(_) => "Uuid".into(),
             Value::List(l) => format!("List({} items)", l.len()),
+            Value::Array(a) => format!("Array({} items)", a.len()),
             Value::TypedNull(k) => format!("Null({k:?})"),
         }
     }
@@ -132,6 +138,32 @@ impl_value_type! {
 
 /// A list has no single SQL type; `None` is the untyped NULL.
 impl<T: Into<Value>> ValueType for Vec<T> {}
+
+/// A collection bound as a single array parameter, for PostgreSQL's `= any(:ids)`.
+///
+/// ```ignore
+/// db.query::<User>("select * from users where id = any(:ids)")
+///     .param("ids", Array(ids)) // one placeholder, however many ids
+///     .fetch_all().await?;
+/// ```
+///
+/// A `Vec` (a [`Value::List`]) expands to a placeholder per element and is capped by
+/// [`Dialect::max_parameters`](crate::Dialect::max_parameters); an array is not. An
+/// empty array is valid (`= any('{}')` matches nothing). The server picks the array's
+/// element type from the statement; the elements are converted to it. Only PostgreSQL
+/// supports arrays.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Array<T>(pub Vec<T>);
+
+impl<T: Into<Value>> From<Array<T>> for Value {
+    fn from(v: Array<T>) -> Self {
+        Value::Array(v.0.into_iter().map(Into::into).collect())
+    }
+}
+
+impl<T: Into<Value>> ValueType for Array<T> {
+    const NULL: Value = Value::TypedNull(NullKind::Array);
+}
 
 impl<T: ValueType> ValueType for Option<T> {
     const NULL: Value = T::NULL;
@@ -381,6 +413,19 @@ mod tests {
             Value::from(vec!["a", "b"]),
             Value::List(vec![Value::Text("a".into()), Value::Text("b".into())])
         );
+    }
+
+    #[test]
+    fn array_is_one_value_and_none_is_a_typed_null() {
+        let v = Value::from(Array(vec![1_i64, 2]));
+        assert_eq!(v, Value::Array(vec![Value::I64(1), Value::I64(2)]));
+        assert_eq!(v.kind(), "Array(2 items)");
+        assert_eq!(Value::from(Array::<i32>(vec![])), Value::Array(vec![]));
+        assert_eq!(
+            Value::from(None::<Array<i32>>),
+            Value::TypedNull(NullKind::Array)
+        );
+        assert!(!v.is_null());
     }
 
     #[test]

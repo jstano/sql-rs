@@ -21,6 +21,12 @@ pub fn bind(value: Value) -> Result<SqliteValue> {
         Value::DateTime(v) => SqliteValue::Text(v.format("%F %T%.f").to_string()),
         Value::DateTimeUtc(v) => SqliteValue::Text(v.naive_utc().format("%F %T%.f").to_string()),
         Value::Uuid(v) => SqliteValue::Text(v.to_string()),
+        Value::Array(_) => {
+            return Err(Error::UnsupportedType(
+                "array parameters are only supported on PostgreSQL; use a list in `in (:name)`"
+                    .into(),
+            ));
+        }
         Value::List(_) => {
             return Err(Error::UnsupportedType(
                 "list parameters must be expanded before binding".into(),

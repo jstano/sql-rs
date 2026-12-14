@@ -1,6 +1,7 @@
 //! SQL Server backend for sql-rs, built on `tiberius`.
 
 mod convert;
+mod error;
 mod pool;
 mod varchar;
 
@@ -83,7 +84,7 @@ impl SqlServerConnection {
         tcp.set_nodelay(true).map_err(Error::driver)?;
         let client = Client::connect(config, tcp.compat_write())
             .await
-            .map_err(Error::driver)?;
+            .map_err(error::db_error)?;
         Ok(Self::new(client))
     }
 
@@ -214,14 +215,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Executor for SqlServerConnection<
         let client = &mut self.client;
         Box::pin(async_stream::try_stream! {
             let query = bind_all(sql, &params)?;
-            let stream = query.query(client).await.map_err(Error::driver)?;
+            let stream = query.query(client).await.map_err(error::db_error)?;
             futures_util::pin_mut!(stream);
 
             // The stream covers every result set. Each one starts with a
             // `Metadata` item, so rows are always labelled with the column names
             // of their own result set.
             let mut columns: Arc<[String]> = Arc::from(Vec::new());
-            while let Some(item) = stream.try_next().await.map_err(Error::driver)? {
+            while let Some(item) = stream.try_next().await.map_err(error::db_error)? {
                 match item {
                     QueryItem::Metadata(meta) => {
                         columns = meta.columns().iter().map(|c| c.name().to_string()).collect();
@@ -239,18 +240,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Executor for SqlServerConnection<
         let result = bind_all(sql, &params)?
             .execute(&mut self.client)
             .await
-            .map_err(Error::driver)?;
+            .map_err(error::db_error)?;
         Ok(statement_count(result.rows_affected()))
+    }
+
+    /// A script inside a transaction gets the guard (`batch` itself carries BEGIN /
+    /// COMMIT / ROLLBACK and must not). `simple_query` sends it as one batch, so the
+    /// guard's `THROW` stops the whole script when the server has already rolled the
+    /// transaction back, instead of letting it autocommit.
+    async fn script_batch(&mut self, sql: &str) -> Result<()> {
+        let sql = guard_sql(sql.to_owned(), self.tx.in_transaction());
+        self.batch(&sql).await
     }
 
     async fn batch(&mut self, sql: &str) -> Result<()> {
         self.client
             .simple_query(sql)
             .await
-            .map_err(Error::driver)?
+            .map_err(error::db_error)?
             .into_results()
             .await
-            .map_err(Error::driver)?;
+            .map_err(error::db_error)?;
         Ok(())
     }
 }

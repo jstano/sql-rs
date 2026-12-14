@@ -4,6 +4,7 @@
 //! side talks to it over channels.
 
 mod convert;
+mod error;
 mod pool;
 mod worker;
 
@@ -74,7 +75,7 @@ fn prepare<'c>(
 ) -> Result<rusqlite::CachedStatement<'c>> {
     // Cached per connection (see `STATEMENT_CACHE` in `worker.rs`); a statement goes
     // back to the cache reset and with its bindings cleared when it is dropped.
-    let mut statement = conn.prepare_cached(sql).map_err(Error::driver)?;
+    let mut statement = conn.prepare_cached(sql).map_err(error::sqlite_error)?;
     // SQLite would read an unbound parameter (say `@name`) as NULL.
     if statement.parameter_count() != params.len() {
         return Err(Error::driver(rusqlite::Error::InvalidParameterCount(
@@ -86,7 +87,7 @@ fn prepare<'c>(
         let value: SqliteValue = convert::bind(param)?;
         statement
             .raw_bind_parameter(i + 1, value)
-            .map_err(Error::driver)?;
+            .map_err(error::sqlite_error)?;
     }
     Ok(statement)
 }
@@ -100,7 +101,7 @@ fn send_rows(
     let mut statement = prepare(conn, sql, params)?;
     let mut rows = statement.raw_query();
     let mut columns: Option<Arc<[String]>> = None;
-    while let Some(row) = rows.next().map_err(Error::driver)? {
+    while let Some(row) = rows.next().map_err(error::sqlite_error)? {
         // Read the names only after the first step: SQLite re-prepares a cached
         // statement there if the schema changed, so `select *` may gain columns.
         let columns = columns
@@ -110,7 +111,7 @@ fn send_rows(
             })
             .clone();
         let values = (0..columns.len())
-            .map(|i| convert::read(row.get_ref(i).map_err(Error::driver)?))
+            .map(|i| convert::read(row.get_ref(i).map_err(error::sqlite_error)?))
             .collect::<Result<Vec<_>>>()?;
         let message = Message::Row(Row::new(columns, values));
         if out.blocking_send(Ok(message)).is_err() {
@@ -125,7 +126,7 @@ fn execute(conn: &rusqlite::Connection, sql: &str, params: Vec<Value>) -> Result
     let mut statement = prepare(conn, sql, params)?;
     let before = conn.total_changes();
     let mut rows = statement.raw_query();
-    while rows.next().map_err(Error::driver)?.is_some() {}
+    while rows.next().map_err(error::sqlite_error)?.is_some() {}
     // `changes` keeps its old value after DDL and selects.
     Ok(if conn.total_changes() == before {
         0
@@ -186,7 +187,7 @@ impl Executor for SqliteConnection {
                     return Ok(()); // nothing left to roll back
                 }
                 ensure_in_transaction(conn, in_tx)?;
-                conn.execute_batch(&sql).map_err(Error::driver)
+                conn.execute_batch(&sql).map_err(error::sqlite_error)
             })
             .await
     }

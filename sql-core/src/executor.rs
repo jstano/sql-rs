@@ -1,4 +1,6 @@
+use crate::bulk::BulkInsert;
 use crate::statement::{Query, Update};
+use crate::trace;
 use crate::transaction::{self, Transaction, TransactionOptions, TxState};
 use crate::{BooleanMode, FromRow, Result, Row, Value};
 use futures_util::stream::BoxStream;
@@ -20,6 +22,22 @@ impl Dialect {
             Dialect::Postgres => format!("${n}"),
             Dialect::SqlServer => format!("@P{n}"),
             Dialect::Sqlite => format!("?{n}"),
+        }
+    }
+
+    /// The most parameters one statement can bind, counting every placeholder (each
+    /// element of an expanded list is one).
+    ///
+    /// * PostgreSQL: 65,535 (the protocol counts them in 16 bits).
+    /// * SQL Server: `sp_executesql` takes at most 2,100 parameters in total, and tiberius
+    ///   passes the statement text and the parameter declarations as two of them, which
+    ///   leaves 2,098 for the statement itself.
+    /// * SQLite: the bundled library's `SQLITE_MAX_VARIABLE_NUMBER`, 32,766 since 3.32.
+    pub fn max_parameters(self) -> usize {
+        match self {
+            Dialect::Postgres => 65_535,
+            Dialect::SqlServer => 2_098,
+            Dialect::Sqlite => 32_766,
         }
     }
 
@@ -67,6 +85,46 @@ pub trait Executor: Send {
     /// Runs one or more parameterless statements.
     #[doc(hidden)]
     fn batch(&mut self, sql: &str) -> impl Future<Output = Result<()>> + Send;
+
+    /// Runs a script for [`Executor::execute_script`]. Defaults to [`Executor::batch`];
+    /// SQL Server adds the guard against a transaction the server has rolled back.
+    /// Wrappers must forward it.
+    #[doc(hidden)]
+    fn script_batch(&mut self, sql: &str) -> impl Future<Output = Result<()>> + Send {
+        self.batch(sql)
+    }
+
+    /// Runs a script of several statements in one round trip, without parameters (no
+    /// `:name` rewriting) and without reading any rows. Like every statement it first
+    /// applies a rollback deferred by a dropped [`Transaction`], and inside a
+    /// transaction it is part of it.
+    ///
+    /// * PostgreSQL: the simple query protocol, so the statements run in one implicit
+    ///   transaction unless the script manages its own. A script that is exactly
+    ///   `COMMIT` is sent as `SELECT 1; COMMIT` (see `batch`) so that committing an
+    ///   aborted transaction fails.
+    /// * SQL Server: `simple_query`, which is a single batch. `GO` is a client tool
+    ///   command, not T-SQL, so it is not understood; statements such as
+    ///   `CREATE VIEW` must be the only statement in their batch. Inside a transaction
+    ///   the script is prefixed with the check that the server has not rolled the
+    ///   transaction back (omitted for scripts starting with `CREATE VIEW` and the
+    ///   like), so it fails instead of autocommitting.
+    /// * SQLite: `execute_batch`; it stops at the first failing statement, whose
+    ///   earlier statements stay applied (unless in a transaction that is rolled
+    ///   back).
+    ///
+    /// Do not put `BEGIN` / `COMMIT` / `ROLLBACK` in a script run inside a
+    /// [`Transaction`]: the guard's bookkeeping would no longer match the database.
+    /// Use [`Executor::begin`] for that.
+    fn execute_script(&mut self, sql: &str) -> impl Future<Output = Result<()>> + Send
+    where
+        Self: Sized,
+    {
+        async move {
+            transaction::flush(self).await?;
+            trace::traced("script", sql, Box::pin(self.script_batch(sql))).await
+        }
+    }
 
     /// A `select` whose rows are built with [`FromRow`].
     fn query<T>(&mut self, sql: impl Into<String>) -> Query<'_, Self, T>
@@ -129,6 +187,15 @@ pub trait Executor: Send {
         Self: Sized,
     {
         transaction::begin(self, options)
+    }
+
+    /// An `insert` of many rows into `table`, sent as multi-row `values` statements.
+    /// See [`BulkInsert`].
+    fn bulk_insert(&mut self, table: impl Into<String>) -> BulkInsert<'_, Self>
+    where
+        Self: Sized,
+    {
+        BulkInsert::new(self, table.into())
     }
 }
 

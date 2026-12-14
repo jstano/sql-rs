@@ -34,6 +34,7 @@ chrono = "0.4"
 rust_decimal = "1"
 thiserror = "2"
 tokio = "1"
+tracing = "0.1"
 uuid = "1"
 
 # Xcode 27.1's linker writes a proc-macro dylib with a mis-aligned LINKEDIT string pool when

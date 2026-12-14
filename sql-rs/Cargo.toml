@@ -29,6 +29,7 @@ sql-rs = { path = ".", features = ["postgres", "sqlite", "sqlserver"] }
 native-tls = "0.2"
 postgres-native-tls = "0.5"
 futures-util.workspace = true
+tracing.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }
 testcontainers = "0.23"
 testcontainers-modules = { version = "0.11", features = ["postgres", "mssql_server"] }

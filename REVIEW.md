@@ -43,16 +43,16 @@ From the code review of 2026-12-13, which compared sql-rs with sqlx. Ticked item
 
 ## 5. Missing features
 
-- [ ] **Structured database errors:** expose the SQLSTATE or error number and the constraint name. Add `is_unique_violation()`, `is_foreign_key_violation()`, `is_serialization_failure()` and `is_deadlock()`.
-- [ ] **Multi-statement scripts:** add a public way to run one, such as exposing `batch` as `execute_script`.
-- [ ] **Choosing the database at runtime:** add an `AnyConnection` / `AnyPool` (an enum over the backends), so the database can come from config.
-- [ ] **Migrations:** add versioned migration files with a history table, or at least document a pattern.
-- [ ] **Logging and `tracing`:** log statements with timings and warn on slow statements.
-- [ ] **Large `in` lists:** SQL Server allows 2,100 parameters and PostgreSQL 65,535.
-  - [ ] Detect when a statement would exceed the limit and return a clear error.
-  - [ ] PostgreSQL: support array parameters, so `= any(:ids)` works.
-- [ ] **Bulk inserts:** add a multi-row insert helper (like sqlx's `QueryBuilder::push_values`) instead of one round trip per row.
-- [ ] **Pool:** make `close()` awaitable, and add hooks before a connection is handed out and after it is returned.
+- [x] **Structured database errors:** expose the SQLSTATE or error number and the constraint name. Add `is_unique_violation()`, `is_foreign_key_violation()`, `is_serialization_failure()` and `is_deadlock()`. Done: server errors are `Error::Database(Box<DatabaseError>)` (code, number, constraint, table, column, `DatabaseErrorKind`, driver error as source) with the four `is_*` helpers; `Error::Driver` is kept for I/O and client-side failures.
+- [x] **Multi-statement scripts:** add a public way to run one, such as exposing `batch` as `execute_script`. Done: `Executor::execute_script(sql)` flushes a pending rollback, then runs the script through a hidden provided `script_batch` (defaults to `batch`; SQL Server adds the `@@TRANCOUNT` guard inside a transaction, which `batch` itself cannot carry).
+- [x] **Choosing the database at runtime:** add an `AnyConnection` / `AnyPool` (an enum over the backends), so the database can come from config.
+  - Done: `sql-rs/src/any.rs` has `AnyConnection`, `AnyManager` and `AnyPool`, chosen by URL scheme (`postgres://`, `sqlite:`, `sqlserver://`); new `Error::InvalidUrl`; tests in `sql-rs/tests/any.rs`.
+- [x] **Migrations:** add versioned migration files with a history table, or at least document a pattern. Done: `Migrator` in `sql-core/src/migrate.rs` (Flyway-style `V<int>__name.sql`, history table, checksums, per-migration transactions, advisory/app locks, `GO` splitting on SQL Server, no-transaction marker, `status`).
+- [x] **Logging and `tracing`:** log statements with timings and warn on slow statements. Done: one `sql_rs` event per statement (`debug!`, or `warn!` from `set_slow_statement_threshold`, default 1s) with kind, rewritten SQL, parameter count (never values), rows, elapsed and error; streams are logged when they end or are dropped.
+- [x] **Large `in` lists:** SQL Server allows 2,100 parameters and PostgreSQL 65,535.
+  - [x] Detect when a statement would exceed the limit and return a clear error. Done: `Dialect::max_parameters()` (PostgreSQL 65,535, SQL Server 2,098, SQLite 32,766) is checked at the end of `rewrite_named_parameters`, so every statement path including `execute_batch` fails with `Error::TooManyParameters { count, limit }` before anything is sent; the SQL Server figure assumes tiberius' `@stmt` and `@params` use two of the 2,100 and is checked by the ignored `sqlserver_limits` test.
+  - [x] PostgreSQL: support array parameters, so `= any(:ids)` works. Done: `Array(vec)` converts to `Value::Array`, which binds as one placeholder and is adapted to the server's inferred array type in `PgParam`; SQL Server and SQLite return `Error::UnsupportedType`. Reading array columns is still section 6.
+- [x] **Pool:** make `close()` awaitable, and add hooks before a connection is handed out and after it is returned. Done: `Pool::close_and_wait()` (`close()` stays non-blocking, so nothing breaks) waits for borrowed connections, their rollbacks and `after_release`; `PoolBuilder::before_acquire` / `after_release` hooks return `Result<bool>`, the first runs last in the checkout validation, the second in the spawned drop task after the rollback.
 
 ## 6. Types
 
@@ -86,8 +86,8 @@ From the code review of 2026-12-13, which compared sql-rs with sqlx. Ticked item
 | `:name` parameters and `in` list expansion | ✓ | ✗ |
 | SQL Server | ✓ | ✗ (dropped in 0.7) |
 | MySQL | ✗ | ✓ |
-| Migrations | ✗ | ✓ |
-| Pick the database at runtime (`Any`) | ✗ | ✓ |
+| Migrations | ✓ (versioned, integer versions) | ✓ |
+| Pick the database at runtime (`Any`) | ✓ | ✓ |
 | Custom type derives | ✗ | ✓ |
 | Structured database errors | ✗ | ✓ |
 | Statement cache | ✗ | ✓ |

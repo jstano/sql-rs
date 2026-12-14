@@ -16,7 +16,8 @@ bb8.workspace = true
 futures-util.workspace = true
 rust_decimal.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["rt", "time", "sync"] }
+tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

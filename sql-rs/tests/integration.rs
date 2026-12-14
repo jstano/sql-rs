@@ -266,7 +266,10 @@ async fn generated_keys(db: &mut impl Executor) {
         .update("insert into keyed (name) values ('a')")
         .execute_returning_key::<i64>("id")
         .await;
-    assert!(matches!(duplicate, Err(Error::Driver(_))), "{duplicate:?}");
+    assert!(
+        duplicate.as_ref().is_err_and(Error::is_unique_violation),
+        "{duplicate:?}"
+    );
 
     let mut tx = db.begin().await.unwrap();
     let several = tx

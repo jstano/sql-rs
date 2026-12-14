@@ -1,3 +1,4 @@
+use crate::trace;
 use crate::{BooleanMode, Dialect, Executor, Result, RowStream, Value};
 use std::future::Future;
 
@@ -70,12 +71,23 @@ pub struct TxState {
     isolation_changed: bool,
     /// When the pool last took the connection back; see `PoolBuilder::check_after_idle`.
     returned_at: Option<std::time::Instant>,
+    /// The pool must close the connection instead of reusing it.
+    discard: bool,
 }
 
 impl TxState {
     /// Records that the pool has just taken the connection back.
     pub(crate) fn mark_returned(&mut self) {
         self.returned_at = Some(std::time::Instant::now());
+    }
+
+    /// Makes the pool close the connection when it comes back.
+    pub(crate) fn mark_discard(&mut self) {
+        self.discard = true;
+    }
+
+    pub(crate) fn is_discarded(&self) -> bool {
+        self.discard
     }
 
     /// How long ago the pool took the connection back, if it ever did.
@@ -209,13 +221,14 @@ pub(crate) async fn begin<E: Executor>(
         let state = exec.tx_state();
         state.pending_rollback = Some(1);
         state.isolation_changed = options.isolation_level.is_some();
-        exec.batch(&dialect.begin_sql(options.isolation_level))
-            .await?;
+        let sql = dialect.begin_sql(options.isolation_level);
+        trace::traced("begin", &sql, Box::pin(exec.batch(&sql))).await?;
         exec.tx_state().pending_rollback = None;
     } else {
         // A savepoint left behind by a dropped future holds no work and ends with
         // the outer transaction.
-        exec.batch(&dialect.savepoint_sql(depth + 1)).await?;
+        let sql = dialect.savepoint_sql(depth + 1);
+        trace::traced("savepoint", &sql, Box::pin(exec.batch(&sql))).await?;
     }
     exec.tx_state().depth = depth + 1;
     Ok(Transaction {
@@ -231,12 +244,21 @@ pub(crate) async fn flush<E: Executor>(exec: &mut E) -> Result<()> {
     let Some(level) = exec.tx_state().pending_rollback else {
         return Ok(());
     };
+    // Boxed: every statement awaits `flush`, but a rollback is rarely pending. Inline,
+    // its rollback and isolation-restore futures would be part of every statement's
+    // future, which overflowed a 2 MiB test thread's stack on SQL Server in debug builds.
+    Box::pin(flush_pending(exec, level)).await
+}
+
+async fn flush_pending<E: Executor>(exec: &mut E, level: usize) -> Result<()> {
     let dialect = exec.dialect();
     if level <= 1 {
-        exec.batch(dialect.rollback_sql()).await?;
+        let sql = dialect.rollback_sql();
+        trace::traced("rollback", sql, Box::pin(exec.batch(sql))).await?;
         end_outermost(exec).await?;
     } else {
-        exec.batch(&dialect.rollback_to_sql(level)).await?;
+        let sql = dialect.rollback_to_sql(level);
+        trace::traced("rollback", &sql, Box::pin(exec.batch(&sql))).await?;
         exec.tx_state().depth = level - 1;
     }
     exec.tx_state().pending_rollback = None;
@@ -248,7 +270,7 @@ async fn end_outermost<E: Executor>(exec: &mut E) -> Result<()> {
     exec.tx_state().depth = 0;
     if exec.tx_state().isolation_changed {
         if let Some(sql) = dialect.restore_isolation_sql() {
-            exec.batch(sql).await?;
+            trace::traced("restore isolation", sql, Box::pin(exec.batch(sql))).await?;
         }
         // Cleared only once restored, so a failure leaves the connection marked dirty.
         exec.tx_state().isolation_changed = false;
@@ -270,11 +292,12 @@ impl<E: Executor> Transaction<'_, E> {
         flush(self.exec).await?;
         let dialect = self.exec.dialect();
         if self.level == 1 {
-            self.exec.batch(dialect.commit_sql()).await?;
+            let sql = dialect.commit_sql();
+            trace::traced("commit", sql, Box::pin(self.exec.batch(sql))).await?;
             end_outermost(self.exec).await?;
         } else {
             if let Some(sql) = dialect.release_sql(self.level) {
-                self.exec.batch(&sql).await?;
+                trace::traced("release", &sql, Box::pin(self.exec.batch(&sql))).await?;
             }
             self.exec.tx_state().depth = self.level - 1;
         }
@@ -328,6 +351,10 @@ impl<E: Executor> Executor for Transaction<'_, E> {
 
     fn batch(&mut self, sql: &str) -> impl Future<Output = Result<()>> + Send {
         self.exec.batch(sql)
+    }
+
+    fn script_batch(&mut self, sql: &str) -> impl Future<Output = Result<()>> + Send {
+        self.exec.script_batch(sql)
     }
 }
 

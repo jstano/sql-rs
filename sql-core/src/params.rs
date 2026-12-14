@@ -35,7 +35,9 @@ impl BooleanMode {
         match value {
             Value::Bool(b) => *value = self.convert(*b),
             Value::TypedNull(NullKind::Bool) => *value = Value::TypedNull(self.null_kind()),
-            Value::List(items) => items.iter_mut().for_each(|v| self.apply(v)),
+            Value::List(items) | Value::Array(items) => {
+                items.iter_mut().for_each(|v| self.apply(v))
+            }
             _ => {}
         }
     }
@@ -173,6 +175,19 @@ mod tests {
         let mut p = params! { "a" => true };
         p.apply_boolean_mode(BooleanMode::Native);
         assert_eq!(p.get("a"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn boolean_mode_applies_to_array_elements() {
+        let mut p = params! { "a" => crate::Array(vec![true, false]) };
+        p.apply_boolean_mode(BooleanMode::YN);
+        assert_eq!(
+            p.get("a"),
+            Some(&Value::Array(vec![
+                Value::Text("Y".into()),
+                Value::Text("N".into())
+            ]))
+        );
     }
 
     #[test]

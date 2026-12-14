@@ -8,6 +8,7 @@ use crate::{
 use futures_util::future::BoxFuture;
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,13 +38,56 @@ pub trait ConnectionManager: Send + Sync + 'static {
 }
 
 type Hook<C> = Box<dyn for<'c> Fn(&'c mut C) -> BoxFuture<'c, Result<()>> + Send + Sync>;
+/// A hook that decides whether a connection stays in use.
+type BoolHook<C> = Arc<dyn for<'c> Fn(&'c mut C) -> BoxFuture<'c, Result<bool>> + Send + Sync>;
 type LastError = Arc<Mutex<Option<String>>>;
+
+/// Counts the connections that are checked out, or on their way back (rolling back, or
+/// running the `after_release` hook), so that closing the pool can wait for them.
+#[derive(Default)]
+struct Leases {
+    outstanding: AtomicUsize,
+    returned: tokio::sync::Notify,
+}
+
+impl Leases {
+    fn lease(self: &Arc<Self>) -> Lease {
+        self.outstanding.fetch_add(1, Ordering::SeqCst);
+        Lease(self.clone())
+    }
+
+    async fn wait_for_all(&self) {
+        loop {
+            // Created before the check, so that a wake-up in between is not lost.
+            let returned = self.returned.notified();
+            if self.outstanding.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            returned.await;
+        }
+    }
+}
+
+/// One outstanding connection. Dropped only after the connection is back in bb8.
+struct Lease(Arc<Leases>);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if self.0.outstanding.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.returned.notify_waiters();
+        }
+    }
+}
 
 /// Adapts a [`ConnectionManager`] to bb8, adding session setup and timeouts.
 struct Adapter<M: ConnectionManager> {
     manager: M,
     init_sql: Vec<String>,
     after_connect: Option<Hook<M::Connection>>,
+    before_acquire: Option<BoolHook<M::Connection>>,
+    /// Whether `ConnectionManager::check` runs when a connection is handed out. bb8 is
+    /// always told to validate, so that the reset and `before_acquire` always run.
+    test_on_check_out: bool,
     create_timeout: Option<Duration>,
     recycle_timeout: Option<Duration>,
     /// Skip `check` for connections returned to the pool more recently than this.
@@ -99,11 +143,15 @@ impl<M: ConnectionManager> bb8::ManageConnection for Adapter<M> {
                 (self.check_after_idle, conn.tx_state().idle_for()),
                 (Some(threshold), Some(idle)) if idle < threshold
             );
-            if recent {
-                Ok(())
-            } else {
-                self.manager.check(conn).await
+            if self.test_on_check_out && !recent {
+                self.manager.check(conn).await?;
             }
+            if let Some(hook) = &self.before_acquire
+                && !hook(conn).await?
+            {
+                return Err(Error::ConnectionRejected("before_acquire"));
+            }
+            Ok(())
         })
         .await;
         self.record(&result);
@@ -113,7 +161,8 @@ impl<M: ConnectionManager> bb8::ManageConnection for Adapter<M> {
     fn has_broken(&self, conn: &mut M::Connection) -> bool {
         // bb8 calls this when a connection comes back, which is when idling starts.
         conn.tx_state().mark_returned();
-        conn.tx_state().is_dirty() || self.manager.is_closed(conn)
+        let state = conn.tx_state();
+        state.is_dirty() || state.is_discarded() || self.manager.is_closed(conn)
     }
 }
 
@@ -136,6 +185,8 @@ pub struct Pool<M: ConnectionManager> {
     /// `None` once closed.
     inner: Arc<Mutex<Option<bb8::Pool<Adapter<M>>>>>,
     last_error: LastError,
+    leases: Arc<Leases>,
+    after_release: Option<BoolHook<M::Connection>>,
     max_size: u32,
     rollback_timeout: Duration,
 }
@@ -145,6 +196,8 @@ impl<M: ConnectionManager> Clone for Pool<M> {
         Self {
             inner: self.inner.clone(),
             last_error: self.last_error.clone(),
+            leases: self.leases.clone(),
+            after_release: self.after_release.clone(),
             max_size: self.max_size,
             rollback_timeout: self.rollback_timeout,
         }
@@ -167,6 +220,8 @@ impl<M: ConnectionManager> Pool<M> {
             check_after_idle: None,
             init_sql: Vec::new(),
             after_connect: None,
+            before_acquire: None,
+            after_release: None,
         }
     }
 
@@ -177,10 +232,18 @@ impl<M: ConnectionManager> Pool<M> {
     /// Borrows a connection. The wait timeout covers waiting for a free slot as well
     /// as opening and checking a connection.
     pub async fn get(&self) -> Result<PooledConnection<M>> {
-        let pool = self.current().ok_or(Error::PoolClosed)?;
+        // The lease is taken under the lock `close` takes the pool with, so a `get` is
+        // either refused or waited for by `close_and_wait`.
+        let (pool, lease) = {
+            let guard = self.inner.lock().expect("not poisoned");
+            let pool = guard.as_ref().ok_or(Error::PoolClosed)?.clone();
+            (pool, self.leases.lease())
+        };
         match pool.get_owned().await {
             Ok(conn) => Ok(PooledConnection {
                 conn: Some(conn),
+                lease: Some(lease),
+                after_release: self.after_release.clone(),
                 rollback_timeout: self.rollback_timeout,
             }),
             Err(bb8::RunError::User(error)) => Err(error),
@@ -199,10 +262,27 @@ impl<M: ConnectionManager> Pool<M> {
         }
     }
 
-    /// Closes the pool: later [`get`](Self::get) calls fail, and connections are closed
-    /// once they are no longer borrowed.
+    /// Closes the pool without waiting: later [`get`](Self::get) calls fail with
+    /// [`Error::PoolClosed`], idle connections are closed, and borrowed ones are closed
+    /// as they come back. Use [`close_and_wait`](Self::close_and_wait) to know when that
+    /// is done.
     pub fn close(&self) {
         self.inner.lock().expect("not poisoned").take();
+    }
+
+    /// Closes the pool like [`close`](Self::close), then waits until every borrowed
+    /// connection has come back, including the rollback of an open transaction and the
+    /// [`after_release`](PoolBuilder::after_release) hook, which run in the background
+    /// when a connection is dropped. Idle connections are dropped before this returns.
+    ///
+    /// A `get` that was already waiting for a connection when the pool closed may still
+    /// succeed; its connection is waited for too. The wait ends only when every
+    /// [`PooledConnection`] has been dropped, so drop yours first (or this never
+    /// returns). Calling it again, or on a clone, waits the same way.
+    pub async fn close_and_wait(&self) {
+        let pool = self.inner.lock().expect("not poisoned").take();
+        self.leases.wait_for_all().await;
+        drop(pool); // the last reference to the idle connections
     }
 }
 
@@ -232,6 +312,8 @@ pub struct PoolBuilder<M: ConnectionManager> {
     check_after_idle: Option<Duration>,
     init_sql: Vec<String>,
     after_connect: Option<Hook<M::Connection>>,
+    before_acquire: Option<BoolHook<M::Connection>>,
+    after_release: Option<BoolHook<M::Connection>>,
 }
 
 impl<M: ConnectionManager> PoolBuilder<M> {
@@ -307,7 +389,8 @@ impl<M: ConnectionManager> PoolBuilder<M> {
         self
     }
 
-    /// Limit for rolling back a transaction left open on a returned connection; the
+    /// Limit for the work done when a connection is dropped: rolling back a transaction
+    /// left open on it, and the [`after_release`](Self::after_release) hook. The
     /// connection is closed if it is exceeded.
     pub fn rollback_timeout(mut self, timeout: Duration) -> Self {
         self.rollback_timeout = timeout;
@@ -336,6 +419,56 @@ impl<M: ConnectionManager> PoolBuilder<M> {
         F: for<'c> Fn(&'c mut M::Connection) -> BoxFuture<'c, Result<()>> + Send + Sync + 'static,
     {
         self.after_connect = Some(Box::new(hook));
+        self
+    }
+
+    /// Runs `hook` each time [`Pool::get`] is about to hand out a connection, a new one
+    /// included. It runs last: after any transaction left open was rolled back and after
+    /// the [`check`](Self::test_on_check_out), and its time counts against
+    /// [`recycle_timeout`](Self::recycle_timeout).
+    ///
+    /// `Ok(true)` hands the connection out. `Ok(false)` or an error closes it, and the
+    /// pool tries another (opening a new one if needed) until the wait timeout, which
+    /// then reports [`Error::PoolTimeout`] with the last rejection. A hook that rejects
+    /// everything therefore makes every `get` time out. For example, to retire
+    /// connections whose session state has drifted:
+    ///
+    /// ```ignore
+    /// builder.before_acquire(|conn| Box::pin(async move {
+    ///     let n: i64 = conn.query_scalar("select count(*) from sess_flags").fetch_one().await?;
+    ///     Ok(n == 0)
+    /// }))
+    /// ```
+    ///
+    /// For per-borrow setup (as opposed to a veto), the hook may also run statements.
+    pub fn before_acquire<F>(mut self, hook: F) -> Self
+    where
+        F: for<'c> Fn(&'c mut M::Connection) -> BoxFuture<'c, Result<bool>> + Send + Sync + 'static,
+    {
+        self.before_acquire = Some(Arc::new(hook));
+        self
+    }
+
+    /// Runs `hook` when a [`PooledConnection`] is dropped, before the connection goes
+    /// back to the pool. A transaction left open is rolled back first, and the hook runs
+    /// only if that worked.
+    ///
+    /// `Ok(true)` returns the connection for reuse. `Ok(false)`, an error, or
+    /// exceeding [`rollback_timeout`](Self::rollback_timeout) closes it instead, and the
+    /// pool opens a replacement when needed. Use it to reset session state, or to
+    /// retire connections that should not be reused.
+    ///
+    /// Because `Drop` cannot await, the hook runs in a task spawned on the runtime
+    /// that drops the connection. The connection is not idle, and does not count in
+    /// [`PoolStatus::idle`], until the hook finishes, and
+    /// [`close_and_wait`](Pool::close_and_wait) waits for it. Without a runtime the hook
+    /// cannot run, so the connection is closed. A connection the pool discards on its
+    /// own (broken, expired, over `max_size`) does not run the hook again.
+    pub fn after_release<F>(mut self, hook: F) -> Self
+    where
+        F: for<'c> Fn(&'c mut M::Connection) -> BoxFuture<'c, Result<bool>> + Send + Sync + 'static,
+    {
+        self.after_release = Some(Arc::new(hook));
         self
     }
 
@@ -374,6 +507,8 @@ impl<M: ConnectionManager> PoolBuilder<M> {
             manager: self.manager,
             init_sql: self.init_sql,
             after_connect: self.after_connect,
+            before_acquire: self.before_acquire,
+            test_on_check_out: self.test_on_check_out,
             create_timeout: self.create_timeout,
             recycle_timeout: self.recycle_timeout,
             check_after_idle: self.check_after_idle,
@@ -384,7 +519,8 @@ impl<M: ConnectionManager> PoolBuilder<M> {
             .min_idle(self.min_idle)
             .idle_timeout(self.idle_timeout)
             .max_lifetime(self.max_lifetime)
-            .test_on_check_out(self.test_on_check_out)
+            // Always on: the adapter decides whether `check` runs.
+            .test_on_check_out(true)
             .connection_timeout(self.wait_timeout.unwrap_or(FOREVER))
             .reaper_rate(reaper_rate)
             .build_unchecked(adapter);
@@ -392,6 +528,8 @@ impl<M: ConnectionManager> PoolBuilder<M> {
         Ok(Pool {
             inner: Arc::new(Mutex::new(Some(pool))),
             last_error,
+            leases: Arc::default(),
+            after_release: self.after_release,
             max_size: self.max_size,
             rollback_timeout: self.rollback_timeout,
         })
@@ -400,12 +538,16 @@ impl<M: ConnectionManager> PoolBuilder<M> {
 
 /// A borrowed connection; it is an [`Executor`] and goes back to the pool on drop.
 ///
-/// If it is dropped while a transaction is still open, the rollback is sent right away
-/// from a spawned task and the connection is returned afterwards. If that fails, or no
-/// runtime is available, the connection is closed instead.
+/// If it is dropped while a transaction is still open, or the pool has an
+/// [`after_release`](PoolBuilder::after_release) hook, the rollback and the hook run
+/// right away in a spawned task and the connection is returned afterwards. If that
+/// fails, or no runtime is available, the connection is closed instead.
 pub struct PooledConnection<M: ConnectionManager> {
     /// `None` only during drop.
     conn: Option<bb8::PooledConnection<'static, Adapter<M>>>,
+    /// Released after `conn` is back in bb8.
+    lease: Option<Lease>,
+    after_release: Option<BoolHook<M::Connection>>,
     rollback_timeout: Duration,
 }
 
@@ -428,17 +570,38 @@ impl<M: ConnectionManager> Drop for PooledConnection<M> {
         let Some(mut conn) = self.conn.take() else {
             return;
         };
-        if !conn.tx_state().is_dirty() {
-            return; // dropping `conn` returns it to the pool
+        let lease = self.lease.take();
+        let hook = self.after_release.take();
+        if hook.is_none() && !conn.tx_state().is_dirty() {
+            drop(conn); // returns it to the pool
+            drop(lease);
+            return;
         }
-        // Either way, `has_broken` discards the connection if it is still dirty when
-        // `conn` is dropped.
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let limit = self.rollback_timeout;
-            runtime.spawn(async move {
-                let _ = tokio::time::timeout(limit, reset_transaction(&mut *conn)).await;
-            });
-        }
+        // Dropping `conn` is what returns it; `has_broken` then closes it if it is
+        // still dirty or was marked for discarding.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            if hook.is_some() {
+                conn.tx_state().mark_discard(); // the hook could not run
+            }
+            drop(conn);
+            drop(lease);
+            return;
+        };
+        let limit = self.rollback_timeout;
+        runtime.spawn(async move {
+            let release = async {
+                reset_transaction(&mut *conn).await?;
+                match &hook {
+                    Some(hook) => hook(&mut *conn).await,
+                    None => Ok(true),
+                }
+            };
+            if !matches!(tokio::time::timeout(limit, release).await, Ok(Ok(true))) {
+                conn.tx_state().mark_discard();
+            }
+            drop(conn);
+            drop(lease);
+        });
     }
 }
 
@@ -466,6 +629,10 @@ impl<M: ConnectionManager> Executor for PooledConnection<M> {
     fn batch(&mut self, sql: &str) -> impl Future<Output = Result<()>> + Send {
         (**self).batch(sql)
     }
+
+    fn script_batch(&mut self, sql: &str) -> impl Future<Output = Result<()>> + Send {
+        (**self).script_batch(sql)
+    }
 }
 
 #[cfg(test)]
@@ -483,6 +650,8 @@ mod tests {
         hang_begin: Arc<AtomicBool>,
         fail_checks: Arc<AtomicUsize>,
         checks: Arc<AtomicUsize>,
+        dropped: Arc<AtomicUsize>,
+        slow_rollback: Arc<AtomicBool>,
     }
 
     impl Log {
@@ -492,6 +661,9 @@ mod tests {
         fn checks(&self) -> usize {
             self.checks.load(Ordering::SeqCst)
         }
+        fn dropped(&self) -> usize {
+            self.dropped.load(Ordering::SeqCst)
+        }
         fn created(&self) -> usize {
             self.created.load(Ordering::SeqCst)
         }
@@ -500,6 +672,12 @@ mod tests {
     struct Fake {
         log: Log,
         tx: TxState,
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            self.log.dropped.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     impl Executor for Fake {
@@ -522,6 +700,9 @@ mod tests {
                 }
                 if self.log.hang_rollback.load(Ordering::SeqCst) {
                     std::future::pending::<()>().await;
+                }
+                if self.log.slow_rollback.load(Ordering::SeqCst) {
+                    tokio::time::sleep(SHORT * 2).await;
                 }
             }
             self.log.sql.lock().unwrap().push(sql.to_string());
@@ -823,5 +1004,237 @@ mod tests {
         let _conn = pool.get().await.unwrap();
         assert_eq!(log.sql(), ["BEGIN", "ROLLBACK"]);
         assert_eq!(log.created(), 1);
+    }
+
+    #[tokio::test]
+    async fn close_and_wait_waits_for_borrowed_connections() {
+        let log = Log::default();
+        let pool = builder(&log).build().unwrap();
+        let held = pool.get().await.unwrap();
+
+        let closing = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.close_and_wait().await }
+        });
+        pause().await;
+        assert!(!closing.is_finished(), "a connection is still borrowed");
+        assert!(matches!(pool.get().await, Err(Error::PoolClosed)));
+
+        drop(held);
+        tokio::time::timeout(SHORT * 10, closing)
+            .await
+            .expect("finishes once the connection is back")
+            .unwrap();
+        assert_eq!(log.dropped(), 1, "the connection was closed");
+    }
+
+    #[tokio::test]
+    async fn close_and_wait_drops_idle_connections() {
+        let log = Log::default();
+        let pool = builder(&log).max_size(3).min_idle(2).build().unwrap();
+        pause().await;
+        assert_eq!(log.created(), 2);
+        pool.close_and_wait().await;
+        assert_eq!(log.dropped(), 2);
+        pool.close_and_wait().await; // again: nothing to wait for
+        assert!(matches!(pool.get().await, Err(Error::PoolClosed)));
+    }
+
+    #[tokio::test]
+    async fn close_and_wait_waits_for_the_spawned_rollback() {
+        let log = Log::default();
+        log.slow_rollback.store(true, Ordering::SeqCst);
+        let pool = builder(&log).build().unwrap();
+        leak_transaction(&pool).await;
+        assert_eq!(log.sql(), ["BEGIN"], "rollback still running");
+
+        pool.close_and_wait().await;
+        assert_eq!(log.sql(), ["BEGIN", "ROLLBACK"]);
+        assert_eq!(log.dropped(), 1);
+    }
+
+    #[tokio::test]
+    async fn close_and_wait_waits_for_a_get_in_progress() {
+        let log = Log::default();
+        let pool = builder(&log).wait_timeout(SHORT * 10).build().unwrap();
+        let held = pool.get().await.unwrap();
+        let waiting = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.get().await.map(drop) }
+        });
+        tokio::task::yield_now().await;
+        pause().await;
+        let closing = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.close_and_wait().await }
+        });
+        pause().await;
+        drop(held); // the waiting `get` receives it, and is waited for in turn
+        waiting.await.unwrap().unwrap();
+        closing.await.unwrap();
+        assert_eq!(log.dropped(), 1);
+    }
+
+    fn recorder(
+        name: &'static str,
+        keep: bool,
+    ) -> impl Fn(&mut Fake) -> BoxFuture<'_, Result<bool>> {
+        move |conn| Box::pin(async move { conn.batch(name).await.map(|()| keep) })
+    }
+
+    #[tokio::test]
+    async fn hooks_run_in_order_around_a_borrow() {
+        let log = Log::default();
+        let pool = builder(&log)
+            .init_sql("init")
+            .after_connect(|conn| Box::pin(async move { conn.batch("connect").await }))
+            .before_acquire(recorder("before", true))
+            .after_release(recorder("after", true))
+            .build()
+            .unwrap();
+        drop(pool.get().await.unwrap());
+        pause().await;
+        drop(pool.get().await.unwrap());
+        pause().await;
+        assert_eq!(
+            log.sql(),
+            ["init", "connect", "before", "after", "before", "after"]
+        );
+        assert_eq!(log.created(), 1, "reused");
+    }
+
+    #[tokio::test]
+    async fn hooks_run_after_the_transaction_reset_and_the_check() {
+        let log = Log::default();
+        let pool = builder(&log)
+            .before_acquire(recorder("before", true))
+            .after_release(recorder("after", true))
+            .build()
+            .unwrap();
+        leak_transaction(&pool).await;
+        pause().await;
+        // The rollback comes first, the release hook only after it.
+        assert_eq!(log.sql(), ["before", "BEGIN", "ROLLBACK", "after"]);
+        let checks = log.checks();
+        drop(pool.get().await.unwrap());
+        assert_eq!(log.checks(), checks + 1);
+        assert_eq!(&log.sql()[4], "before");
+    }
+
+    #[tokio::test]
+    async fn before_acquire_runs_even_without_a_check() {
+        let log = Log::default();
+        let pool = builder(&log)
+            .test_on_check_out(false)
+            .before_acquire(recorder("before", true))
+            .build()
+            .unwrap();
+        drop(pool.get().await.unwrap());
+        drop(pool.get().await.unwrap());
+        assert_eq!(log.sql(), ["before", "before"]);
+        assert_eq!(log.checks(), 0);
+    }
+
+    #[tokio::test]
+    async fn before_acquire_false_or_error_discards_the_connection() {
+        let log = Log::default();
+        let rejected = Arc::new(AtomicUsize::new(1));
+        let pool = builder(&log)
+            .before_acquire({
+                let rejected = rejected.clone();
+                move |_| {
+                    let reject = rejected
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok();
+                    Box::pin(async move { Ok(!reject) })
+                }
+            })
+            .build()
+            .unwrap();
+        // The first connection is turned down; a second one is opened and used.
+        drop(pool.get().await.unwrap());
+        assert_eq!(log.created(), 2);
+        assert_eq!(log.dropped(), 1);
+
+        let pool = builder(&log)
+            .before_acquire(|_| Box::pin(async { Err(Error::NoRows) }))
+            .build()
+            .unwrap();
+        let error = pool.get().await.err().unwrap();
+        assert!(
+            matches!(&error, Error::PoolTimeout { last_error: Some(e) } if e.contains("expected exactly one row")),
+            "{error}"
+        );
+
+        let pool = builder(&log)
+            .before_acquire(recorder("never", false))
+            .build()
+            .unwrap();
+        let error = pool.get().await.err().unwrap();
+        assert!(
+            matches!(&error, Error::PoolTimeout { last_error: Some(e) } if e.contains("before_acquire")),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn after_release_false_error_or_timeout_discards_the_connection() {
+        for hook_result in ["false", "error", "timeout"] {
+            let log = Log::default();
+            let builder = builder(&log).rollback_timeout(SHORT);
+            let pool = match hook_result {
+                "false" => builder.after_release(recorder("after", false)),
+                "error" => builder.after_release(|_| Box::pin(async { Err(Error::NoRows) })),
+                _ => builder.after_release(|_| {
+                    Box::pin(async {
+                        std::future::pending::<()>().await;
+                        Ok(true)
+                    })
+                }),
+            }
+            .build()
+            .unwrap();
+            drop(pool.get().await.unwrap());
+            pause().await;
+            assert_eq!(log.dropped(), 1, "{hook_result}: closed");
+            assert_eq!(pool.status().size, 0, "{hook_result}");
+            drop(pool.get().await.unwrap());
+            assert_eq!(log.created(), 2, "{hook_result}: replaced");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_connection_is_not_idle_while_the_release_hook_runs() {
+        let log = Log::default();
+        let pool = builder(&log)
+            .wait_timeout(SHORT * 10)
+            .after_release(|conn| {
+                Box::pin(async move {
+                    tokio::time::sleep(SHORT * 2).await;
+                    conn.batch("after").await.map(|()| true)
+                })
+            })
+            .build()
+            .unwrap();
+        drop(pool.get().await.unwrap());
+        assert_eq!(pool.status().idle, 0);
+        // Only one connection exists, so this waits for the hook to finish.
+        let _conn = pool.get().await.unwrap();
+        assert_eq!(log.sql(), ["after"]);
+        assert_eq!(log.created(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_rollback_skips_the_release_hook() {
+        let log = Log::default();
+        log.fail_rollback.store(true, Ordering::SeqCst);
+        let pool = builder(&log)
+            .after_release(recorder("after", true))
+            .build()
+            .unwrap();
+        leak_transaction(&pool).await;
+        pause().await;
+        assert_eq!(log.sql(), ["BEGIN"]);
+        assert_eq!(log.dropped(), 1);
     }
 }

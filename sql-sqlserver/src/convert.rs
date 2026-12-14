@@ -38,6 +38,12 @@ pub fn bind(query: &mut Query<'_>, value: &Value) -> Result<()> {
         Value::DateTime(v) => query.bind(*v),
         Value::DateTimeUtc(v) => query.bind(*v),
         Value::Uuid(v) => query.bind(*v),
+        Value::Array(_) => {
+            return Err(Error::UnsupportedType(
+                "array parameters are only supported on PostgreSQL; use a list in `in (:name)`"
+                    .into(),
+            ));
+        }
         Value::List(_) => {
             return Err(Error::UnsupportedType(
                 "list parameters must be expanded before binding".into(),

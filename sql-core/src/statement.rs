@@ -1,3 +1,4 @@
+use crate::trace::Tracker;
 use crate::transaction::flush;
 use crate::{
     ColumnPlan, Dialect, Error, Executor, IntoParams, Params, Result, Row, Value,
@@ -52,11 +53,15 @@ impl<'e, E: Executor, T: Send + 'static> Query<'e, E, T> {
             params.apply_boolean_mode(exec.boolean_mode());
             let (text, bound) = rewrite_named_parameters(&text, exec.dialect(), &params)?;
             flush(exec).await?;
+            // Dropped with the stream, so an abandoned stream is logged as well.
+            let mut tracker = Tracker::start("query", &text, bound.len());
             let mut rows = exec.stream_rows(text, bound);
             let mut plan = ColumnPlan::new();
-            while let Some(mut row) = rows.try_next().await? {
-                yield mapper(&mut row, &mut plan)?;
+            while let Some(mut row) = rows.try_next().await.inspect_err(|e| tracker.failed(e))? {
+                tracker.row();
+                yield mapper(&mut row, &mut plan).inspect_err(|e| tracker.failed(e))?;
             }
+            tracker.done();
         }
     }
 
@@ -121,7 +126,10 @@ impl<'e, E: Executor> Update<'e, E> {
         params.apply_boolean_mode(exec.boolean_mode());
         let (text, bound) = rewrite_named_parameters(&text, exec.dialect(), &params)?;
         flush(exec).await?;
-        exec.run(text, bound).await
+        let mut tracker = Tracker::start("update", &text, bound.len());
+        let result = exec.run(text, bound).await;
+        tracker.record_count(&result);
+        result
     }
 
     /// Executes a single-row `insert` and returns the key the database generated.
@@ -158,8 +166,20 @@ impl<'e, E: Executor> Update<'e, E> {
         let (text, bound) = rewrite_named_parameters(&text, dialect, &params)?;
         let text = dialect.returning_key_sql(&text, column);
         flush(exec).await?;
+        let mut tracker = Tracker::start("insert returning key", &text, bound.len());
         // Read to the end: an error can follow the rows.
-        let mut rows: Vec<Row> = exec.stream_rows(text, bound).try_collect().await?;
+        let rows: Result<Vec<Row>> = exec.stream_rows(text, bound).try_collect().await;
+        let mut rows = match rows {
+            Ok(rows) => {
+                tracker.set_rows(rows.len() as u64);
+                tracker.done();
+                rows
+            }
+            Err(e) => {
+                tracker.failed(&e);
+                return Err(e);
+            }
+        };
 
         let inserted = match dialect {
             Dialect::Postgres | Dialect::Sqlite => rows.len() as i64,
@@ -193,7 +213,10 @@ impl<'e, E: Executor> Update<'e, E> {
             all.apply_boolean_mode(mode);
             let (text, bound) = rewrite_named_parameters(&text, dialect, &all)?;
             flush(exec).await?;
-            counts.push(exec.run(text, bound).await?);
+            let mut tracker = Tracker::start("update", &text, bound.len());
+            let result = exec.run(text, bound).await;
+            tracker.record_count(&result);
+            counts.push(result?);
         }
         Ok(counts)
     }

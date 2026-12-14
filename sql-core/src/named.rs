@@ -4,7 +4,10 @@ use std::collections::HashMap;
 /// Rewrites `:name` parameters to the dialect's positional placeholders.
 ///
 /// * a name used several times is bound once and the placeholder reused;
-/// * a [`Value::List`] expands to a comma-separated placeholder list;
+/// * a [`Value::List`] expands to a comma-separated placeholder list, while a
+///   [`Value::Array`] binds as one placeholder (an empty one is fine: `= any(:ids)`);
+/// * a statement that needs more placeholders than [`Dialect::max_parameters`] fails with
+///   [`Error::TooManyParameters`] instead of being sent;
 /// * on PostgreSQL, dollar-quoted strings (`$$..$$`, `$tag$..$tag$`) and `E'..'` escape
 ///   strings are copied verbatim, and a `:` directly after an identifier character, a
 ///   digit or `)` (an array slice such as `a[1:n]`) is not a parameter;
@@ -121,6 +124,13 @@ pub fn rewrite_named_parameters(
         }
     }
 
+    let limit = dialect.max_parameters();
+    if bound.len() > limit {
+        return Err(Error::TooManyParameters {
+            count: bound.len(),
+            limit,
+        });
+    }
     Ok((out, bound))
 }
 
@@ -307,6 +317,59 @@ mod tests {
         let (out, _) =
             rewrite_named_parameters("select [:x], `:y`, :a, :a", Dialect::Sqlite, &p).unwrap();
         assert_eq!(out, "select [:x], `:y`, ?1, ?1");
+    }
+
+    #[test]
+    fn an_array_binds_one_placeholder_and_may_be_empty() {
+        let p = params(&[
+            ("ids", Value::Array(vec![Value::I32(1), Value::I32(2)])),
+            ("none", Value::Array(vec![])),
+        ]);
+        let (out, bound) = rewrite_named_parameters(
+            "where a = any(:ids) and b = any(:none) and c = any(:ids)",
+            Dialect::Postgres,
+            &p,
+        )
+        .unwrap();
+        assert_eq!(out, "where a = any($1) and b = any($2) and c = any($1)");
+        assert_eq!(bound.len(), 2);
+        assert!(matches!(&bound[0], Value::Array(a) if a.len() == 2));
+    }
+
+    #[test]
+    fn too_many_parameters_fail_per_dialect() {
+        for dialect in [Dialect::Postgres, Dialect::SqlServer, Dialect::Sqlite] {
+            let limit = dialect.max_parameters();
+            let list =
+                |n: usize| params(&[("ids", Value::List((0..n as i64).map(Value::I64).collect()))]);
+            let (_, bound) = rewrite_named_parameters("in (:ids)", dialect, &list(limit)).unwrap();
+            assert_eq!(bound.len(), limit);
+
+            let err = rewrite_named_parameters("in (:ids)", dialect, &list(limit + 1)).unwrap_err();
+            assert!(
+                matches!(err, Error::TooManyParameters { count, limit: l }
+                    if count == limit + 1 && l == limit),
+                "{dialect:?}: {err}"
+            );
+            assert!(err.to_string().contains("temp table"));
+        }
+        assert_eq!(Dialect::Postgres.max_parameters(), 65_535);
+        assert_eq!(Dialect::Sqlite.max_parameters(), 32_766);
+    }
+
+    #[test]
+    fn scalars_and_lists_count_together() {
+        let mut p = params(&[("a", Value::I32(1))]);
+        p.insert(
+            "ids",
+            Value::List(vec![Value::I32(0); Dialect::SqlServer.max_parameters()]),
+        );
+        let err =
+            rewrite_named_parameters(":a, :a, in (:ids)", Dialect::SqlServer, &p).unwrap_err();
+        assert!(matches!(err, Error::TooManyParameters { count: 2099, .. }));
+        // A huge array is still one parameter.
+        let big = params(&[("ids", Value::Array(vec![Value::I32(0); 100_000]))]);
+        assert!(rewrite_named_parameters("any(:ids)", Dialect::Postgres, &big).is_ok());
     }
 
     #[test]

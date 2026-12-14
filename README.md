@@ -106,6 +106,27 @@ let pool = SqlitePool::builder(SqliteManager::new("app.db"))
   `IsolationLevel::Serializable`: it takes the write lock at the start, where a plain
   `begin` can fail with "database is locked" at the first write.
 
+## Choosing the database at runtime
+
+`AnyConnection` and `AnyPool` pick the backend from a URL, so it can come from config
+(only the enabled features are available):
+
+```rust
+use sql_rs::{AnyManager, AnyPool, Pool};
+
+let pool: AnyPool = Pool::builder(AnyManager::from_url(&std::env::var("DATABASE_URL")?)?).build()?;
+let mut db = pool.get().await?;   // implements `Executor`
+// or, unpooled: AnyConnection::connect("sqlite::memory:").await?
+```
+
+- `postgres://user:pw@host:5432/db` (also `postgresql://`): passed to `tokio-postgres`; no TLS.
+- `sqlite::memory:`, `sqlite:app.db`, `sqlite://app.db`, `sqlite:///abs/app.db`.
+- `sqlserver://user:pw@host:1433/db?TrustServerCertificate=true` (also `mssql://`): becomes
+  an ADO string; query parameters are appended as `key=value`, and values may be
+  percent-encoded but not contain `;`.
+- For TLS, the statement cache size and so on, build the backend's manager and convert
+  it with `AnyManager::from(manager)`.
+
 ## Generated keys
 
 ```rust
@@ -130,6 +151,32 @@ Differences from the Java library: no `QuerySingleResult` (use
 returning empty; an empty collection parameter is an error; no transaction timeout or
 propagation modes (nesting is savepoints); enum and locale converters are not ported (bind
 strings).
+
+## Scripts and logging
+
+`db.execute_script("create table ...; insert ...;").await?` runs several statements in one
+round trip, without parameters (PostgreSQL simple query protocol, one SQL Server batch
+without `GO`, SQLite `execute_batch`). Inside a transaction it is part of it.
+
+Statements are logged through [`tracing`](https://docs.rs/tracing) with the target
+`sql_rs`: `debug` with the SQL, parameter count (never the values), rows and elapsed time,
+and `warn` for statements at least `set_slow_statement_threshold(..)` long (default 1s).
+
+## Migrations
+
+```rust
+let migrator = Migrator::from_dir("migrations")?; // V1__create_users.sql, V2__add_index.sql
+// or embedded: Migrator::from_files([("V1__a.sql", include_str!("../migrations/V1__a.sql"))])?
+let report = migrator.run(&mut db).await?;
+```
+
+Flyway-style: integer versions only (no `V1_1`, no `R__`), a `sql_rs_migrations` history
+table, a checksum per script (CRLF/LF agnostic) so an edited, missing or out-of-order
+migration is an error (`ignore_missing`, `out_of_order` relax that), and one transaction
+per migration. Concurrent migrators are serialised with an advisory lock on PostgreSQL and
+SQL Server (SQLite: `BEGIN IMMEDIATE`). SQL Server scripts may use `GO` separator lines. A
+leading `-- sql-rs: no-transaction` comment runs a script outside a transaction (`CREATE INDEX
+CONCURRENTLY`, `VACUUM`). `migrator.status(&mut db)` lists applied and pending versions.
 
 ## Tests
 

@@ -1,4 +1,6 @@
 use bytes_compat::BytesMut;
+#[cfg(test)]
+use sql_core::NullKind;
 use sql_core::{Decimal, Error, Result, Uuid, Value};
 use std::error::Error as StdError;
 use tokio_postgres::types::{FromSql, IsNull, Kind, ToSql, Type, to_sql_checked};
@@ -89,6 +91,12 @@ impl ToSql for PgParam<'_> {
             },
             Value::Uuid(v) => v.to_sql_checked(ty, out),
             Value::List(_) => Err("list parameters must be expanded before binding".into()),
+            // Each element is adapted to the element type the server inferred, so an
+            // `Array<i32>` binds to `bigint[]`; the slice impl rejects a non-array type.
+            Value::Array(items) => {
+                let items: Vec<PgParam<'_>> = items.iter().map(PgParam).collect();
+                items.as_slice().to_sql_checked(ty, out)
+            }
         }
     }
 
@@ -284,6 +292,59 @@ mod tests {
 
     fn domain(base: Type) -> Type {
         Type::new("dom".into(), 90002, Kind::Domain(base), "public".into())
+    }
+
+    #[test]
+    fn arrays_adapt_to_the_inferred_element_type() {
+        let ints = |v: &[i32]| Value::Array(v.iter().map(|n| Value::I32(*n)).collect());
+        // An i32 array binds to bigint[], smallint[] and text[] like the scalar does.
+        assert_eq!(
+            bind(ints(&[1, 2]), Type::INT8_ARRAY).unwrap(),
+            vec![1_i64, 2].to_sql_vec(&Type::INT8_ARRAY)
+        );
+        assert_eq!(
+            bind(ints(&[1, 2]), Type::INT2_ARRAY).unwrap(),
+            vec![1_i16, 2].to_sql_vec(&Type::INT2_ARRAY)
+        );
+        assert_eq!(
+            bind(ints(&[1, 2]), Type::TEXT_ARRAY).unwrap(),
+            vec!["1".to_string(), "2".to_string()].to_sql_vec(&Type::TEXT_ARRAY)
+        );
+        // NULL elements and an empty array are fine.
+        assert_eq!(
+            bind(
+                Value::Array(vec![Value::I32(1), Value::TypedNull(NullKind::I32)]),
+                Type::INT4_ARRAY
+            )
+            .unwrap(),
+            vec![Some(1_i32), None].to_sql_vec(&Type::INT4_ARRAY)
+        );
+        assert_eq!(
+            bind(ints(&[]), Type::INT4_ARRAY).unwrap(),
+            Vec::<i32>::new().to_sql_vec(&Type::INT4_ARRAY)
+        );
+        let id = Value::Text(Uuid::nil().to_string());
+        assert_eq!(
+            bind(Value::Array(vec![id]), Type::UUID_ARRAY).unwrap(),
+            vec![Uuid::nil()].to_sql_vec(&Type::UUID_ARRAY)
+        );
+        // Not an array type, wrong element type, or out of range: all errors.
+        assert!(bind(ints(&[1]), Type::INT4).is_err());
+        assert!(bind(ints(&[1]), Type::BOOL_ARRAY).is_err());
+        assert!(bind(ints(&[70_000]), Type::INT2_ARRAY).is_err());
+        assert!(bind(Value::Array(vec![ints(&[1])]), Type::INT4_ARRAY).is_err());
+    }
+
+    trait ToSqlVec {
+        fn to_sql_vec(&self, ty: &Type) -> Vec<u8>;
+    }
+
+    impl<T: ToSql> ToSqlVec for Vec<T> {
+        fn to_sql_vec(&self, ty: &Type) -> Vec<u8> {
+            let mut out = BytesMut::new();
+            self.to_sql(ty, &mut out).unwrap();
+            out.to_vec()
+        }
     }
 
     #[test]

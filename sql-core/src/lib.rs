@@ -16,20 +16,27 @@
 //! tx.commit().await?; // dropping `tx` instead rolls back
 //! ```
 
+mod bulk;
 mod error;
 mod executor;
 mod from_row;
+mod migrate;
 mod named;
 mod params;
 mod pool;
 mod row;
 mod statement;
+mod trace;
 mod transaction;
 mod value;
 
-pub use error::{Error, Result};
+pub use bulk::BulkInsert;
+pub use error::{DatabaseError, DatabaseErrorKind, Error, Result};
 pub use executor::{Dialect, Executor, RowStream};
 pub use from_row::{ColumnPlan, FromRow};
+pub use migrate::{
+    DEFAULT_MIGRATION_TABLE, Migration, MigrationReport, MigrationState, MigrationStatus, Migrator,
+};
 pub use named::rewrite_named_parameters;
 pub use params::{BooleanMode, IntoParams, Params};
 pub use pool::{
@@ -37,10 +44,11 @@ pub use pool::{
 };
 pub use row::{ColumnIndex, Row};
 pub use statement::{Query, Update};
+pub use trace::{set_slow_statement_threshold, slow_statement_threshold};
 pub use transaction::{
     IsolationLevel, Transaction, TransactionOptions, TxState, reset_transaction,
 };
-pub use value::{NullKind, Value, ValueType};
+pub use value::{Array, NullKind, Value, ValueType};
 
 pub use chrono;
 pub use futures_util::future::BoxFuture;
